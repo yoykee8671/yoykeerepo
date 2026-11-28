@@ -12124,6 +12124,8 @@ const PS_ISSUE_LABELS = {
   restock: ["재입고", "ps-green"],
   price: ["판매가", "ps-blue"],
   supply_price: ["매입가(회원가)", "ps-blue"],
+  promo_change: ["본사 할인가 바뀜", "ps-blue"],
+  promo_end: ["본사 할인 끝남", "ps-red"],
   option_price: ["옵션 추가금", "ps-blue"],
   source_removed: ["본사 삭제", "ps-red"],
   source_unlisted: ["본사 진열 중단", "ps-gray"],
@@ -12399,15 +12401,20 @@ function psCandidates() {
     .sort((a, b) => String(b.registeredAt).localeCompare(String(a.registeredAt)) || b.sourceNo - a.sourceNo);
 }
 
+// 일괄 [우프에 반영] 대상: 반영할 값이 있고, 본사 할인 따라가기(promo)가 아닌 것. 할인은 [할인가 적용]으로만.
+const psBulk = (issue) => Boolean(issue.action) && issue.action.kind !== "promo";
+const PS_PROMO_TYPES = ["source_promo", "promo_change", "promo_end"];
+
 function psFilteredIssues() {
   const ps = psState();
   const issues = ps.detail?.issues || [];
   if (ps.issueFilter === "all") return issues;
-  if (ps.issueFilter === "info") return issues.filter((issue) => !issue.action);
+  if (ps.issueFilter === "info") return issues.filter((issue) => !psBulk(issue));
+  if (ps.issueFilter === "promo") return issues.filter((issue) => PS_PROMO_TYPES.includes(issue.type));
   if (["soldout", "restock"].includes(ps.issueFilter)) return issues.filter((issue) => issue.type === ps.issueFilter);
   if (ps.issueFilter === "price") return issues.filter((issue) => issue.type === "price" || issue.type === "option_price");
   if (ps.issueFilter === "hidden") return issues.filter((issue) => String(issue.wooofState || "").startsWith("F"));
-  return issues.filter((issue) => issue.action);
+  return issues.filter(psBulk);
 }
 
 function renderPsIssues() {
@@ -12417,18 +12424,19 @@ function renderPsIssues() {
   const issues = psFilteredIssues();
   const count = (fn) => all.filter(fn).length;
   const chips = [
-    ["action", "반영 가능", count((i) => i.action)],
+    ["action", "반영 가능", count(psBulk)],
     ["soldout", "품절", count((i) => i.type === "soldout")],
     ["restock", "재입고", count((i) => i.type === "restock")],
     ["price", "가격", count((i) => i.type === "price" || i.type === "option_price")],
-    ["info", "확인만", count((i) => !i.action)],
+    ["info", "확인만", count((i) => !psBulk(i))],
+    ...(count((i) => PS_PROMO_TYPES.includes(i.type)) ? [["promo", "본사 할인", count((i) => PS_PROMO_TYPES.includes(i.type))]] : []),
     ["hidden", "우프 미진열", count((i) => String(i.wooofState || "").startsWith("F"))],
     ["all", "전체", all.length]
   ];
   const selected = new Set(ps.selected);
   const canApply = can("productsync", "apply");
-  const actionable = issues.filter((i) => i.action);
-  const selectedActionable = all.filter((i) => i.action && selected.has(i.key)).length;
+  const actionable = issues.filter(psBulk);
+  const selectedActionable = all.filter((i) => psBulk(i) && selected.has(i.key)).length;
   let lastProduct = null;
   const rows = issues.map((issue) => {
     const [label, cls] = PS_ISSUE_LABELS[issue.type] || [issue.type, "ps-gray"];
@@ -12442,6 +12450,7 @@ function renderPsIssues() {
       <td class="ps-change">${issue.from !== undefined ? `${h(psFmtValue(issue.from))} → <strong>${h(psFmtValue(issue.to))}</strong>` : ""}
         <div class="muted">${h(issue.message)}</div>
         ${issue.autoError ? `<div class="danger-text">자동 변경 실패: ${h(issue.autoError)}</div>` : ""}
+        ${canApply && issue.action?.kind === "promo" ? `<button class="small" data-ps-promo-apply="${h(issue.key)}" title="우프 판매가=본사 할인가, 소비자가=본사 정가로 바꿉니다. 카페24 혜택 할인이 걸린 상품은 건너뜁니다.">할인가 적용</button>` : ""}
         ${canApply && ["option_unmatched", "variant_unmatched", "filter_empty"].includes(issue.type) && !sameProduct ? `<button class="small ghost" data-ps-issue-link="${h(issue.wooofProductNo)}" title="이 상품의 연결(옵션 필터·옵션 이름 맞춤)을 고칩니다">옵션 연결</button>` : ""}</td>
       <td>${sameProduct
         ? `<span class="muted">${h(issue.productName)}</span>`
@@ -12625,7 +12634,9 @@ function renderPsLinks() {
     <td>${h(link.sourceName || "-")}${link.sourceFilter ? `<div class="muted">옵션 필터: ${h(link.sourceFilter)}</div>` : ""}
       ${link.sourceMissing ? `<span class="ps-badge ps-red">본사 삭제</span>` : !link.sourceListed ? `<span class="ps-badge ps-gray">본사 진열 중단</span>` : ""}
       ${link.sourceSoldOut ? `<span class="ps-badge ps-red">본사 전체 품절</span>` : ""}
-      ${detail.parked?.[String(link.wooofProductNo)] ? `<span class="ps-badge ps-gray">운영하지 않음</span>` : ""}</td>
+      ${detail.parked?.[String(link.wooofProductNo)] ? `<span class="ps-badge ps-gray">운영하지 않음</span>` : ""}
+      ${link.promoFollow ? `<span class="ps-badge ps-blue" title="원래 판매가 ${money.format(link.promoFollow.before?.price || 0)}원">본사 할인 따라가는 중 ${money.format(link.promoFollow.sale || 0)}원</span>` : ""}
+      ${link.autoPromo ? `<span class="ps-badge ps-gray">할인 자동 따라가기</span>` : ""}</td>
     <td class="num">${link.issueCount ? `<a href="#" data-ps-goto-issues>${link.issueCount}건</a>` : `<span class="muted">0</span>`}</td>
     <td>${canApply ? `<button data-ps-link-edit="${h(link.wooofProductNo)}">수정·확인</button>` : ""}</td>
   </tr>`).join("");
@@ -12772,6 +12783,8 @@ function renderPsLinkForm() {
             <textarea name="valueMap" rows="3" placeholder="Pale Blue = 페일 블루">${h(psMapToText(f.valueMap))}</textarea></div>
         </div>
         <div class="field"><label>메모</label><input name="note" value="${h(f.note || "")}"></div>
+        ${ps.detail?.priceMode === "table" ? `<div class="field"><label class="ps-inline"><input type="checkbox" name="autoPromo" ${f.autoPromo ? "checked" : ""}> 본사 할인 자동 따라가기</label>
+          <div class="muted" style="font-size:12px">본사가 할인하면 재고 확인 때 우프 판매가=할인가, 소비자가=정가로 바꾸고, 할인이 끝나면 원래 가격으로 되돌립니다. 공급가는 바꾸지 않습니다. 카페24 혜택 할인이 걸린 상품은 건너뜁니다.</div></div>` : ""}
         <div class="toolbar">
           <button class="primary" type="submit" ${f.saving ? "disabled" : ""}>${f.saving ? "저장 중…" : "저장하고 비교해 보기"}</button>
           ${f.existing ? `<button type="button" data-ps-link-check>저장 없이 비교</button>
@@ -13001,7 +13014,7 @@ function bindProductSync() {
   });
   on("[data-ps-apply]", "click", async () => {
     // '확인만' 항목도 운영하지 않음용으로 고를 수 있어서, 반영은 반영 가능한 것만 보낸다.
-    const issues = (ps.detail?.issues || []).filter((i) => i.action && ps.selected.includes(i.key));
+    const issues = (ps.detail?.issues || []).filter((i) => psBulk(i) && ps.selected.includes(i.key));
     const keys = issues.map((i) => i.key);
     if (!keys.length) return;
     const products = new Set(issues.map((i) => i.wooofProductNo)).size;
@@ -13024,6 +13037,25 @@ function bindProductSync() {
     } catch (error) {
       showToast(error.message, "error");
     }
+  });
+  on("[data-ps-promo-apply]", "click", async (event) => {
+    const issue = (ps.detail?.issues || []).find((i) => i.key === event.currentTarget.dataset.psPromoApply);
+    if (!issue) return;
+    const supply = prompt(`${issue.productName}\n우프 판매가를 본사 할인가 ${money.format(issue.to)}원으로, 소비자가를 본사 정가로 바꿉니다.\n(카페24 혜택 할인이 걸린 상품이면 이중 할인을 막으려고 건너뜁니다. 할인이 끝나면 '본사 할인 끝남'으로 되돌릴 수 있습니다.)\n\n행사 공급가(원)를 적으세요. 비우면 공급가는 그대로 둡니다.`, "");
+    if (supply === null) return;
+    try {
+      const { job } = await api(`${sourcePath}/apply`, { method: "POST", body: { items: [{ key: issue.key, fingerprint: issue.fingerprint, promo: true, supplyPrice: supply }] } });
+      watchProductSyncJob(job, {
+        onDone: (done) => {
+          if (done.status !== "done") return;
+          const skipped = done.result?.skipped || [];
+          const failed = done.result?.failed || [];
+          if (done.result.applied) showToast("본사 할인가를 적용했습니다.");
+          else if (skipped.length) showToast(`적용하지 않음: ${skipped[0].reason}`, "error");
+          else if (failed.length) showToast(`실패: ${failed[0].error}`, "error");
+        }
+      });
+    } catch (error) { showToast(error.message, "error"); }
   });
   on("[data-ps-dismiss]", "click", async () => {
     const keys = [...ps.selected];
@@ -13263,7 +13295,8 @@ function bindProductSync() {
       sourceFilter: data.sourceFilter || "",
       optionMap: psTextToMap(data.optionMap),
       valueMap: psTextToMap(data.valueMap),
-      note: data.note || ""
+      note: data.note || "",
+      ...(ps.detail?.priceMode === "table" ? { autoPromo: Boolean(event.currentTarget.querySelector("[name=autoPromo]")?.checked) } : {})
     };
     ps.linkForm = { ...ps.linkForm, ...body, saving: true };
     ps.linkCheck = { loading: true };

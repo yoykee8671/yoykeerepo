@@ -1,5 +1,5 @@
 import http from "node:http";
-import { readFile, writeFile, mkdir, stat, unlink, rm } from "node:fs/promises";
+import { readFile, writeFile, mkdir, stat, unlink, rm, rename } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -2528,8 +2528,12 @@ async function writePostgresDb(db) {
   db.__rev = nextRev;
 }
 
+// 파일 저장(로컬·시험용 — 운영은 Postgres). 임시 파일에 쓴 뒤 바꿔치기해서, 쓰는 도중 다른 요청이
+// 반쯤 쓴 파일을 읽지 않게 한다.
 async function writeJson(file, value) {
-  await writeFile(file, `${JSON.stringify(value, null, 2)}\n`);
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`);
+  await rename(tmp, file);
 }
 
 function addAudit(db, actor, action, entityType, entityId, summary, before, after) {
@@ -7595,7 +7599,9 @@ async function routeProductSync(req, res, url, actor, db) {
       // 화면에서 본 값(fingerprint)을 같이 받는다. 서버는 쓰기 직전에 다시 비교해서
       // 이 값과 같을 때만 쓴다.
       const items = (Array.isArray(body.items) ? body.items : [])
-        .map((item) => ({ key: String(item?.key || ""), fingerprint: String(item?.fingerprint ?? "") }))
+        .map((item) => ({ key: String(item?.key || ""), fingerprint: String(item?.fingerprint ?? ""),
+          // 본사 할인가 적용([할인가 적용]으로만). 행사 공급가는 비우면 그대로.
+          ...(item?.promo === true ? { promo: true, supplyPrice: Math.max(0, Math.round(Number(String(item.supplyPrice ?? "").replace(/,/g, "")) || 0)) } : {}) }))
         .filter((item) => item.key);
       if (!items.length) {
         sendJson(res, 400, { error: "반영할 항목을 고르세요." });
