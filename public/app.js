@@ -12405,6 +12405,13 @@ function psCandidates() {
 const psBulk = (issue) => Boolean(issue.action) && issue.action.kind !== "promo";
 const PS_PROMO_TYPES = ["source_promo", "promo_change", "promo_end"];
 
+// 본사 할인 적용·되돌리기 뒤 단가표(입금요청 기준) 반영 결과를 알린다.
+function psPromoNotesText(notes = []) {
+  return notes.map((n) => n.warning ? `⚠ ${n.warning}`
+    : n.added ? `${n.brandName} 단가표에 행사가 ${n.added}건 추가(오늘부터) — 입금요청이 행사가로 계산됩니다.`
+    : n.closed ? `${n.brandName} 단가표 행사가 ${n.closed}건 종료 — 원래 단가로 돌아갑니다.` : "").filter(Boolean).join("\n");
+}
+
 function psFilteredIssues() {
   const ps = psState();
   const issues = ps.detail?.issues || [];
@@ -13028,6 +13035,8 @@ function bindProductSync() {
           if (done.status !== "done") return;
           const failed = done.result?.failed || [];
           const skipped = done.result?.skipped || [];
+          const notes = psPromoNotesText(done.result?.promoNotes);
+          if (notes) alert(notes);
           const parts = [`반영 ${done.result.applied}건`];
           if (skipped.length) parts.push(`건너뜀 ${skipped.length}건(다시 확인해 보니 바뀜)`);
           if (failed.length) parts.push(`실패 ${failed.length}건`);
@@ -13050,6 +13059,8 @@ function bindProductSync() {
           if (done.status !== "done") return;
           const skipped = done.result?.skipped || [];
           const failed = done.result?.failed || [];
+          const notes = psPromoNotesText(done.result?.promoNotes);
+          if (notes) alert(notes);
           if (done.result.applied) showToast("본사 할인가를 적용했습니다.");
           else if (skipped.length) showToast(`적용하지 않음: ${skipped[0].reason}`, "error");
           else if (failed.length) showToast(`실패: ${failed[0].error}`, "error");

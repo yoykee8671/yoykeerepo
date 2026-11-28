@@ -7445,6 +7445,8 @@ const productSync = createProductSyncService({
   },
   api: cafe24,
   shopNos: async () => cafe24ShopNos(await readDb()),
+  // 본사 할인 따라가기/되돌리기 → 단가표 기준 정산 브랜드(패디펫 등)는 단가표에도 행사 기간 가격을 넣는다.
+  onPromo: (event) => syncPromoToCatalog(event),
   // 신상품을 미진열로 등록하면 우프_브랜드 방에 알린다(팀챗 알림 설정의 '신상품 미진열 등록').
   onRegistered: ({ brandName, products }) => {
     if (products.length) sendTeamAlert("product_registered", teamAlerts.productRegisteredNotice({ brandName, count: products.length, products }));
@@ -8010,6 +8012,72 @@ async function planSupplierOrder(db, brand, src, orderNo) {
   const receiver = { name: String(r.name || "").trim(), phone: String(r.cellphone || r.phone || "").trim(), zip: String(r.zipcode || "").trim(),
     addr1: String(r.address1 || "").trim(), addr2: String(r.address2 || "").trim(), memo: String(r.shipping_message || "").trim() };
   return { items, receiver };
+}
+
+// --- 본사 할인 따라가기 ↔ 단가표(입금요청을 단가표로 계산하는 브랜드) ---------------------------
+// 우프 판매가를 본사 할인가로 내리면, 단가표 기준 브랜드는 입금요청이 단가표 가격으로 계산되므로 단가표에도
+// 오늘부터 행사가 줄을 넣는다(판매가 = 할인가 + 옵션 추가금, 공급가 = 행사 공급가 — 품목이 하나일 때만, 아니면 그대로).
+// 할인이 끝나 되돌리면 그 줄을 닫는다(어제까지, 오늘 시작했으면 끈다). 단가표 ↔ 우프 품목은 '상품 매칭'(productLinks)으로 잇는다.
+async function syncPromoToCatalog({ sourceId, supplierCode, wooofProductNo, productName, follow, variants, actorName }) {
+  const db = await readDb();
+  const code = String(supplierCode || "").toUpperCase();
+  const brand = code && db.brands.find((b) => String(b.cafe24Supplier || "").toUpperCase() === code && b.priceBasis === "catalog");
+  if (!brand) return null;
+  const links = (await erp.list("productLinks")).filter((l) => l.brandId === brand.id && Number(l.productNo) === Number(wooofProductNo) && l.status === "linked");
+  const today = kstToday();
+  const actor = { name: actorName || "상품동기화", email: "" };
+  if (!follow) {
+    const open = (db.priceEntries || []).filter((e) => e.brandId === brand.id && e.isActive !== false
+      && Number(e.promoFrom?.wooofProductNo) === Number(wooofProductNo) && (!e.effectiveTo || e.effectiveTo >= today));
+    if (!open.length) return null;
+    const y = new Date(Date.now() + 9 * 3600 * 1000 - 86400000).toISOString().slice(0, 10);
+    for (const e of open) {
+      const before = { effectiveTo: e.effectiveTo, isActive: e.isActive };
+      if (String(e.effectiveFrom) < today) e.effectiveTo = y; else e.isActive = false;
+      e.updatedAt = now();
+      addAudit(db, actor, "update", "price_entry", e.id, `${e.itemName} 본사 할인 끝남 → 행사가 종료 (${productName})`, before, { effectiveTo: e.effectiveTo, isActive: e.isActive });
+    }
+    await writeDb(db);
+    return { wooofProductNo, brandName: brand.name, closed: open.length };
+  }
+  if (!links.length) {
+    return { wooofProductNo, brandName: brand.name, warning: `${brand.name}은 단가표로 입금요청을 계산하는데, 우프 ${wooofProductNo}(${productName})이 단가표 › 상품 매칭에 연결돼 있지 않아 단가표에 행사가를 넣지 못했습니다. 입금요청 금액을 확인하세요.` };
+  }
+  const catalog = new Map(getLatestPriceCatalog(db, brand.id).map((e) => [e.code, e]));
+  const addOf = new Map((variants || []).map((v) => [v.variantCode, v.add]));
+  const single = new Set(links.map((l) => l.entryCode)).size === 1;
+  const added = [];
+  for (const link of links) {
+    const base = catalog.get(link.entryCode);
+    if (!base) continue;
+    const sale = Math.round(Number(follow.sale) + Number(addOf.get(link.variantCode) || 0));
+    const original = number(base.originalPrice || base.consumerPrice) || Math.round(Number(follow.original) + Number(addOf.get(link.variantCode) || 0));
+    // 같은 행사(같은 상품, 오늘 시작)면 새 줄 대신 고친다(할인가가 바뀐 경우). 이전 날 시작한 행사가는 어제까지로 닫는다.
+    const prior = (db.priceEntries || []).filter((e) => e.brandId === brand.id && e.code === base.code && e.isActive !== false
+      && Number(e.promoFrom?.wooofProductNo) === Number(wooofProductNo) && (!e.effectiveTo || e.effectiveTo >= today));
+    const sameDay = prior.find((e) => e.effectiveFrom === today);
+    for (const e of prior) if (e !== sameDay) { e.effectiveTo = new Date(Date.now() + 9 * 3600 * 1000 - 86400000).toISOString().slice(0, 10); e.updatedAt = now(); }
+    const supplyPrice = single && follow.supply ? Math.round(Number(follow.supply)) : number(base.supplyPrice);
+    const fields = { currentSalePrice: sale, salePrice: sale, discountPrice: Math.max(0, original - sale), originalPrice: original, consumerPrice: original, supplyPrice };
+    if (sameDay) {
+      Object.assign(sameDay, fields, { updatedAt: now() });
+      added.push(sameDay.code);
+      continue;
+    }
+    const entry = {
+      id: id("price"), code: base.code, brandId: brand.id, itemCode: base.itemCode || "", itemName: base.itemName || "", spec: base.spec || "", unit: base.unit || "",
+      barcode: base.barcode || "", note: `본사 할인 따라가기(${sourceId}) · 우프 ${wooofProductNo}`, isActive: true,
+      effectiveFrom: today, effectiveTo: "", ...fields,
+      promoFrom: { sourceId, wooofProductNo: Number(wooofProductNo), at: now(), supplyEstimated: !(single && follow.supply) },
+      createdAt: now(), updatedAt: now()
+    };
+    db.priceEntries.push(entry);
+    addAudit(db, actor, "create", "price_entry", entry.id, `${entry.itemName} 본사 할인 행사가 ${sale.toLocaleString("ko-KR")}원 (오늘부터, ${productName})`, null, entry);
+    added.push(entry.code);
+  }
+  if (added.length) await writeDb(db);
+  return { wooofProductNo, brandName: brand.name, added: added.length, codes: added,
+    ...(single || !follow.supply ? {} : { warning: "품목이 여러 개라 행사 공급가는 단가표 각 품목에 넣지 않았습니다(기존 공급가 유지). 단가표에서 확인하세요." }) };
 }
 
 // 아임웹 공급사 로그인 계정을 읽기 모듈에 건넨다. 상품마다 묻기 때문에 1분 동안 기억한다.

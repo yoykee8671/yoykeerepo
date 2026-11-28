@@ -31,4 +31,16 @@ assert.deepEqual(iss[0].action, { kind: "promo_revert", patch: { price: 23000, r
 // 따라가지 않은 상품은 할인이 끝나면 조용히 사라진다
 assert.equal(promoIssues({ price: 23000, salePrice: 23000 }, wooof(23000)).length, 0);
 
+// 일반 공급사(정가 기준): 본사 할인은 '본사 할인'으로만 알리고, 따라가는 동안엔 '판매가≠정가'를 내지 않는다
+const dflt = { sourceId: "munikund", sourceNo: 9, settings: { restockQuantity: 99 } };
+const types = (source, w, link = { sourceNo: 9 }) => ps.computeIssues({ ...dflt, source: { name: "x", options: [], ...source }, wooof: w, link }).map((i) => i.type).sort();
+assert.deepEqual(types({ price: 30000, salePrice: 24000 }, wooof(30000)), ["source_promo"]);
+assert.deepEqual(types({ price: 30000, salePrice: 24000 }, wooof(24000, 30000), { sourceNo: 9, promoFollow: { before: { price: 30000 }, sale: 24000 } }), []);
+assert.deepEqual(types({ price: 30000, salePrice: 30000 }, wooof(24000, 30000), { sourceNo: 9, promoFollow: { before: { price: 30000, retail_price: 0, supply_price: 20000 }, sale: 24000 } }), ["promo_end"]);
+// 따라가지 않았는데 우프 판매가가 정가와 다르면 기존처럼 '판매가'
+assert.deepEqual(types({ price: 30000, salePrice: 30000 }, wooof(28000)), ["price"]);
+// 회원가 공급사(테일릿)는 본사 할인으로 보지 않는다(회원가 = 매입가)
+assert.deepEqual(ps.computeIssues({ sourceId: "tailit", sourceNo: 9, settings: { priceMode: "member", restockQuantity: 99 }, link: { sourceNo: 9 },
+  source: { name: "x", options: [], price: 20800, salePrice: 14200 }, wooof: { ...wooof(20800), supply_price: "14200.00" } }).filter((i) => i.type.startsWith("promo") || i.type === "source_promo"), []);
+
 console.log("product_sync_promo_verify OK");
