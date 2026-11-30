@@ -32,6 +32,7 @@ import json
 from openpyxl import Workbook
 
 from trade_doc_common import DOC_CONFIGS, render
+from xlsx_trim import save_trimmed
 
 
 def _prepare_spec(spec):
@@ -69,7 +70,7 @@ def main():
     # 시트 이름은 양식 제목에서 자간용 공백을 뺀 것 (발  주  서 -> 발주서)
     ws.title = DOC_CONFIGS[doc_type]["title"].replace(" ", "")
     render(ws, doc_type, spec)
-    wb.save(args.output)
+    save_trimmed(wb, args.output)
     print(json.dumps({"ok": True, "lineCount": len(spec.get("lineItems", []))}))
 
 

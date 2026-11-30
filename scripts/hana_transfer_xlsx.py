@@ -16,6 +16,7 @@ import os
 import re
 
 from openpyxl import load_workbook
+from xlsx_trim import save_trimmed
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(HERE, "templates", "hnb_multitrns.xlsx")
@@ -59,7 +60,7 @@ def main():
             cell.value = value if value != "" else None
             if value != "":
                 cell.data_type = "s"
-    wb.save(args.output)
+    save_trimmed(wb, args.output)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ from datetime import datetime, date
 from pathlib import Path
 
 from openpyxl import Workbook, load_workbook
+from xlsx_trim import save_trimmed
 
 
 UPLOAD_HEADERS = [
@@ -154,7 +155,7 @@ def export_workbook(input_path, output_path):
     guide["A9"] = f"대상 브랜드: {brand_name}"
     guide.column_dimensions["A"].width = 110
 
-    wb.save(output_path)
+    save_trimmed(wb, output_path)
 
 
 def import_workbook(input_path):

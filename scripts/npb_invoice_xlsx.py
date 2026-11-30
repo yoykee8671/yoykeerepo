@@ -20,6 +20,7 @@ import json
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+from xlsx_trim import save_trimmed
 
 THIN = Side(style="thin", color="D0D0D0")
 BOX = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
@@ -391,7 +392,7 @@ def build(invoice, path, source=None):
     if sheet:
         wb = Workbook()
         build_logistics(wb, invoice, sheet)
-        wb.save(path)
+        save_trimmed(wb, path)
         return
     # 광고비는 구글시트를 통째로 받아 그 위에 청구서 장을 얹는다. 원본 탭의
     # 수식·서식이 그대로 남는다.
@@ -404,7 +405,7 @@ def build(invoice, path, source=None):
         ws = wb.active
         ws.title = "청구서"
     build_simple(ws, invoice)
-    wb.save(path)
+    save_trimmed(wb, path)
 
 
 def main():

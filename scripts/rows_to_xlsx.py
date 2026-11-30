@@ -22,6 +22,7 @@ import json
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from xlsx_trim import save_trimmed
 
 HEADER_FILL = PatternFill("solid", fgColor="E8E8E8")
 HEADER_FONT = Font(bold=True)
@@ -81,7 +82,7 @@ def main():
             cell.alignment = Alignment(vertical="top", wrap_text=True)
             if ri == 1:
                 cell.font = HEADER_FONT
-    wb.save(args.output)
+    save_trimmed(wb, args.output)
     print(json.dumps({"ok": True, "rowCount": len(spec.get("rows", []))}))
 
 

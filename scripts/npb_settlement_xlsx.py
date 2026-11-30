@@ -23,6 +23,7 @@ from datetime import datetime
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from xlsx_trim import save_trimmed
 
 try:
     from openpyxl.drawing.image import Image as XLImage
@@ -748,7 +749,7 @@ def main():
         used.add(title)
         build_channel_db(wb.create_sheet(title), sheet)
 
-    wb.save(args.output)
+    save_trimmed(wb, args.output)
     print(json.dumps({"ok": True,
                       "channels": len(spec.get("channels", [])),
                       "dbSheets": len(db_sheets),
