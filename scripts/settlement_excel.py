@@ -31,6 +31,7 @@ from datetime import datetime
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from xlsx_trim import save_trimmed
 
 try:
     from openpyxl.drawing.image import Image as XLImage
@@ -521,7 +522,7 @@ def main():
     if spec.get("cancels"):
         build_cancels(wb.create_sheet("취소_교환"), spec["cancels"])
 
-    wb.save(args.output)
+    save_trimmed(wb, args.output)
     print(json.dumps({"ok": True, "sumRow": sr, "lineCount": len(lines)}))
 
 

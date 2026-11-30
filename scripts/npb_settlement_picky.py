@@ -23,6 +23,7 @@ import math
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from xlsx_trim import save_trimmed
 
 # 양식은 맑은 고딕을 쓴다. 리눅스에는 그 글꼴이 없어 fontconfig 가 나눔으로
 # 바꿔 주는데, 받는 쪽(엑셀)에서는 원래 글꼴로 열린다.
@@ -474,7 +475,7 @@ def build(spec, path):
             n += 1
         used.add(name)
         build_source_sheet(wb.create_sheet(name), source)
-    wb.save(path)
+    save_trimmed(wb, path)
 
 
 def main():
