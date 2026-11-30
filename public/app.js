@@ -755,6 +755,7 @@ function ensureRequestFilterDefaults() {
 }
 
 function renderLogin(error = "") {
+  state.guide = null; // 다른 계정으로 들어오면 가이드 편집 권한을 다시 받는다
   app.innerHTML = `
     <main class="login">
       <form class="login-panel" data-login>
@@ -951,11 +952,13 @@ function renderAppInner() {
     ["setup", "확인 필요"],
     ["messenger", "메신저 공유"],
     ["notify", "알림 설정"],
-    ["notion", "노션 기록"]
-  ].filter(([key]) => (key === "monthly" || key === "closing" ? can("settlement", "view") : key === "accounts" ? can("procurement", "view") : key === "notify" ? state.admin?.role === "owner" : key === "trade" ? TRADE_SCREENS.some(([k]) => tradeCan(k)) : can(key, "view")) || (key === "pipeline" && can("reconcile", "view"))
+    ["notion", "노션 기록"],
+    ["guide", "사용가이드"]
+  ].filter(([key]) => key === "guide" || (key === "monthly" || key === "closing" ? can("settlement", "view") : key === "accounts" ? can("procurement", "view") : key === "notify" ? state.admin?.role === "owner" : key === "trade" ? TRADE_SCREENS.some(([k]) => tradeCan(k)) : can(key, "view")) || (key === "pipeline" && can("reconcile", "view"))
     || (key === "setup" && (state.admin?.role === "owner" || can("cash", "edit")))
     || (key === "messenger" && (state.admin?.role === "owner" || can("payments", "view") || can("requests", "view") || can("cash", "view")))
     || (key === "notion" && (state.admin?.role === "owner" || can("payments", "view") || can("procurement", "view"))));
+  state.navTabs = tabs;
   app.innerHTML = `
     <div class="shell">
       <aside class="sidebar">
@@ -1294,6 +1297,7 @@ function renderCurrentTab() {
   if (state.tab === "reconcile") return renderPipeline() + renderReconcile(true);
   if (state.tab === "npb") return renderNpb();
   if (state.tab === "productsync") return renderProductSync();
+  if (state.tab === "guide") return renderGuide();
   return renderDashboard();
 }
 
@@ -1311,13 +1315,14 @@ function currentScreenLabel(tabKey) {
 
 function pageHead(title, subtitle, actions = "") {
   const screenLabel = currentScreenLabel(state.tab);
+  if (state.admin && !state.guide) setTimeout(loadGuides, 0);
   return `
     <div class="topbar">
       <div>
         <h1>${h(title)}${screenLabel ? `<span class="page-crumb"> / ${h(screenLabel)}</span>` : ""}</h1>
         <p>${h(subtitle)}</p>
       </div>
-      <div class="toolbar">${actions}</div>
+      <div class="toolbar">${guideShortcut(state.tab)}${actions}</div>
     </div>
   `;
 }
@@ -2109,11 +2114,251 @@ function bindSupplierCompare() {
   }));
 }
 
+// 공급사 엑셀 올리기: 바뀌는 칸을 먼저 보여 주고 [반영]을 눌러야 적용(빈칸 = 수정 없음).
+// --- 사용가이드 -----------------------------------------------------------------
+// 메뉴별 사용법(글·이미지·양식 파일). 읽기는 누구나, 편집은 사용가이드 편집 권한(오너는 항상).
+// 글 형식(간단 마크다운): # 제목, ## 소제목, - 목록, 1. 번호, > 알림, **굵게**, `코드`, [글자](주소), ![설명](이미지 주소)
+function guideState() {
+  if (!state.guide) state.guide = { loaded: false, loading: false, guides: [], canEdit: false, selected: "", editing: null };
+  return state.guide;
+}
+
+async function loadGuides() {
+  const g = guideState();
+  if (g.loading) return;
+  g.loading = true;
+  try {
+    const data = await api("/api/guides");
+    g.guides = data.guides || [];
+    g.canEdit = Boolean(data.canEdit);
+    g.error = "";
+  } catch (error) {
+    g.error = error.message;
+  } finally {
+    g.loaded = true;
+    g.loading = false;
+  }
+  renderApp();
+}
+
+// 링크·이미지 주소는 우리 가이드 파일, 사이트 안 주소, http(s)만.
+function guideSafeUrl(url) {
+  const u = String(url || "").trim();
+  return /^(https?:\/\/|\/api\/guides\/(files|assets)\/|\/|#)/.test(u) && !/^\/\//.test(u) ? u : "";
+}
+
+function guideInline(text) {
+  let out = h(text);
+  out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
+  out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  out = out.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, label, url) => {
+    const safe = guideSafeUrl(url.replace(/&amp;/g, "&"));
+    return safe ? `<a href="${h(safe)}" target="_blank" rel="noreferrer">${label}</a>` : label;
+  });
+  return out;
+}
+
+function renderGuideBody(body) {
+  const lines = String(body || "").replace(/\r\n/g, "\n").split("\n");
+  const out = [];
+  let list = null;
+  let para = [];
+  const flushPara = () => { if (para.length) { out.push(`<p>${para.map(guideInline).join("<br>")}</p>`); para = []; } };
+  const flushList = () => { if (list) { out.push(`<${list.tag}>${list.items.map((i) => `<li>${guideInline(i)}</li>`).join("")}</${list.tag}>`); list = null; } };
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    const img = line.match(/^!\[([^\]]*)\]\(([^)\s]+)\)\s*$/);
+    const head = line.match(/^(#{1,3})\s+(.*)$/);
+    const ul = line.match(/^\s*[-*]\s+(.*)$/);
+    const ol = line.match(/^\s*\d+[.)]\s+(.*)$/);
+    const quote = line.match(/^>\s?(.*)$/);
+    if (!line.trim()) { flushPara(); flushList(); continue; }
+    if (img) {
+      flushPara(); flushList();
+      const safe = guideSafeUrl(img[2]);
+      if (safe) out.push(`<figure class="guide-fig"><img src="${h(safe)}" alt="${h(img[1])}" loading="lazy">${img[1] ? `<figcaption>${h(img[1])}</figcaption>` : ""}</figure>`);
+      continue;
+    }
+    if (head) { flushPara(); flushList(); const lv = head[1].length + 1; out.push(`<h${lv}>${guideInline(head[2])}</h${lv}>`); continue; }
+    if (quote) { flushPara(); flushList(); out.push(`<div class="notice guide-note">${guideInline(quote[1])}</div>`); continue; }
+    if (ul || ol) {
+      flushPara();
+      const tag = ul ? "ul" : "ol";
+      if (!list || list.tag !== tag) { flushList(); list = { tag, items: [] }; }
+      list.items.push((ul || ol)[1]);
+      continue;
+    }
+    flushList();
+    para.push(line);
+  }
+  flushPara();
+  flushList();
+  return out.join("");
+}
+
+function guideMenuLabel(key) {
+  return (state.navTabs || []).find(([k]) => k === key)?.[1] || ({ guide: "사용가이드" }[key] || key || "공통");
+}
+
+function renderGuide() {
+  const g = guideState();
+  const head = pageHead("사용가이드", "메뉴별 사용 방법과 양식입니다. 각 화면 제목 옆 '사용가이드'를 누르면 그 화면의 가이드가 열립니다.",
+    g.canEdit && !g.editing ? `<button class="primary" data-guide-new>새 가이드</button>` : "");
+  if (!g.loaded) { if (!g.loading) setTimeout(loadGuides, 0); return `${head}<section class="panel"><div class="panel-body"><p class="muted">불러오는 중…</p></div></section>`; }
+  if (g.error) return `${head}<section class="panel"><div class="panel-body"><p class="danger-text">${h(g.error)}</p></div></section>`;
+  const current = g.guides.find((x) => x.id === g.selected) || g.guides[0] || null;
+  const list = g.guides.map((x) => `<button class="guide-item ${current?.id === x.id ? "active" : ""}" data-guide-open="${h(x.id)}">
+      <span>${h(x.title)}</span><small class="muted">${h(guideMenuLabel(x.menu))}${x.isDefault ? "" : x.updatedAt ? ` · ${h(String(x.updatedAt).slice(0, 10))}` : ""}</small></button>`).join("");
+  const body = g.editing ? renderGuideEditor() : current ? `
+      <div class="panel-head"><h2>${h(current.title)}</h2>
+        <div class="toolbar">${current.menu && current.menu !== "guide" ? `<button class="ghost small" data-guide-go="${h(current.menu)}">${h(guideMenuLabel(current.menu))} 화면으로</button>` : ""}
+          ${g.canEdit ? `<button class="small" data-guide-edit="${h(current.id)}">편집</button>` : ""}</div></div>
+      <div class="panel-body guide-body">${renderGuideBody(current.body)}
+        ${(current.attachments || []).length ? `<h3>양식·첨부 파일</h3><ul>${current.attachments.map((a) => `<li><a href="${h(guideSafeUrl(a.url))}" download>${h(a.name)}</a></li>`).join("")}</ul>` : ""}
+        <p class="muted" style="margin-top:24px;font-size:12px">${current.isDefault ? "기본 내용" : `마지막 수정 ${h(String(current.updatedAt || "").slice(0, 16).replace("T", " "))} ${h(current.updatedBy || "")}`}</p>
+      </div>` : `<div class="panel-body"><p class="muted">아직 가이드가 없습니다.</p></div>`;
+  return `${head}<section class="layout guide-layout">
+    <div class="panel"><div class="panel-head"><h2>목차</h2></div><div class="panel-body guide-list">${list}</div></div>
+    <div class="panel">${body}</div></section>`;
+}
+
+function renderGuideEditor() {
+  const e = guideState().editing;
+  const menus = [["", "공통"], ...(state.navTabs || [])];
+  return `<div class="panel-head"><h2>${e.isNew ? "새 가이드" : "가이드 편집"}</h2></div>
+    <div class="panel-body">
+      <form class="form-grid" data-guide-form>
+        <div class="field two">
+          <div><label>제목</label><input name="title" value="${h(e.title || "")}" required></div>
+          <div><label>어느 메뉴 가이드인가요 <span class="muted">(그 화면 제목 옆에 바로가기가 생깁니다)</span></label>
+            <select name="menu">${menus.map(([k, l]) => `<option value="${h(k)}" ${(e.menu || "") === k ? "selected" : ""}>${h(l)}</option>`).join("")}</select></div>
+        </div>
+        <div class="field"><label>내용 <span class="muted"># 제목 · ## 소제목 · - 목록 · 1. 번호 · &gt; 알림 · **굵게** · [글자](주소) · 이미지는 아래 버튼으로</span></label>
+          <textarea name="body" rows="22" data-guide-body style="font-family:ui-monospace,monospace;font-size:13px">${h(e.body || "")}</textarea></div>
+        <div class="toolbar">
+          <label class="file-button"><input type="file" accept="image/*" data-guide-image hidden>이미지 넣기</label>
+          <label class="file-button"><input type="file" data-guide-attach hidden>양식·파일 첨부</label>
+          <button type="button" class="ghost" data-guide-preview>${e.preview ? "편집으로" : "미리보기"}</button>
+        </div>
+        ${(e.attachments || []).length ? `<div class="field"><label>첨부 파일</label><ul>${e.attachments.map((a, i) => `<li>${h(a.name)} <button type="button" class="ghost small" data-guide-detach="${i}">빼기</button></li>`).join("")}</ul></div>` : ""}
+        ${e.preview ? `<div class="guide-body" style="border:1px solid var(--line);border-radius:8px;padding:12px">${renderGuideBody(e.body)}</div>` : ""}
+        <div class="toolbar">
+          <button class="primary" type="submit">저장</button>
+          <button type="button" class="ghost" data-guide-cancel>취소</button>
+          ${!e.isNew && e.builtin && !e.isDefault ? `<button type="button" class="ghost" data-guide-reset>기본 내용으로 되돌리기</button>` : ""}
+          ${!e.isNew && !e.builtin ? `<button type="button" class="danger" data-guide-delete>삭제</button>` : ""}
+        </div>
+      </form>
+    </div>`;
+}
+
+// 화면 제목 옆 바로가기: 그 메뉴의 가이드가 있으면
+function guideShortcut(tab) {
+  const g = state.guide;
+  if (!g?.loaded || tab === "guide") return "";
+  const hit = g.guides.find((x) => x.menu === tab);
+  return hit ? `<button class="ghost small guide-link" data-guide-jump="${h(hit.id)}" title="이 화면 사용 방법">사용가이드</button>` : "";
+}
+
+function bindGuide() {
+  const g = guideState();
+  const on = (sel, ev, fn) => app.querySelectorAll(sel).forEach((el) => el.addEventListener(ev, fn));
+  const syncForm = () => {
+    const form = app.querySelector("[data-guide-form]");
+    if (form && g.editing) Object.assign(g.editing, { title: form.title.value, menu: form.menu.value, body: form.body.value });
+  };
+  const upload = async (file) => {
+    const fileBase64 = await readFileAsBase64(file);
+    const { file: saved } = await api("/api/guides/files", { method: "POST", body: { fileName: file.name, type: file.type, fileBase64, guideId: g.editing?.id || "" } });
+    return saved;
+  };
+  on("[data-guide-open]", "click", (e) => { g.selected = e.currentTarget.dataset.guideOpen; g.editing = null; renderApp(); });
+  on("[data-guide-go]", "click", (e) => { state.tab = e.currentTarget.dataset.guideGo; renderApp(); });
+  on("[data-guide-new]", "click", () => { g.editing = { isNew: true, id: `g${Date.now().toString(36)}`, title: "", menu: "", body: "", attachments: [] }; renderApp(); });
+  on("[data-guide-edit]", "click", (e) => {
+    const x = g.guides.find((y) => y.id === e.currentTarget.dataset.guideEdit);
+    if (x) { g.editing = { ...x, attachments: [...(x.attachments || [])] }; renderApp(); }
+  });
+  on("[data-guide-cancel]", "click", () => { g.editing = null; renderApp(); });
+  on("[data-guide-preview]", "click", () => { syncForm(); g.editing.preview = !g.editing.preview; renderApp(); });
+  on("[data-guide-detach]", "click", (e) => { syncForm(); g.editing.attachments.splice(Number(e.currentTarget.dataset.guideDetach), 1); renderApp(); });
+  on("[data-guide-image]", "change", async (e) => {
+    const file = e.currentTarget.files?.[0];
+    if (!file) return;
+    const area = app.querySelector("[data-guide-body]");
+    const pos = area ? area.selectionStart : null;
+    syncForm();
+    try {
+      const saved = await upload(file);
+      const tag = `\n![${file.name.replace(/\.[^.]+$/, "")}](${saved.url})\n`;
+      const body = g.editing.body || "";
+      g.editing.body = pos === null ? body + tag : body.slice(0, pos) + tag + body.slice(pos);
+      renderApp();
+    } catch (error) { showToast(error.message, "error"); }
+  });
+  on("[data-guide-attach]", "change", async (e) => {
+    const file = e.currentTarget.files?.[0];
+    if (!file) return;
+    syncForm();
+    try {
+      const saved = await upload(file);
+      g.editing.attachments.push({ name: saved.name, url: saved.url });
+      renderApp();
+    } catch (error) { showToast(error.message, "error"); }
+  });
+  on("[data-guide-form]", "submit", async (e) => {
+    e.preventDefault();
+    syncForm();
+    const x = g.editing;
+    try {
+      await api(`/api/guides/${encodeURIComponent(x.id)}`, { method: "PUT", body: { title: x.title, menu: x.menu, order: x.order, body: x.body, attachments: x.attachments } });
+      g.selected = x.id;
+      g.editing = null;
+      showToast("저장했습니다.");
+      g.loaded = false;
+      await loadGuides();
+    } catch (error) { showToast(error.message, "error"); }
+  });
+  on("[data-guide-reset]", "click", async () => {
+    if (!confirm("이 가이드를 기본 내용으로 되돌립니다. 고친 내용은 사라집니다.")) return;
+    await api(`/api/guides/${encodeURIComponent(g.editing.id)}`, { method: "DELETE" });
+    g.editing = null; g.loaded = false; await loadGuides();
+  });
+  on("[data-guide-delete]", "click", async () => {
+    if (!confirm("이 가이드를 지웁니다.")) return;
+    await api(`/api/guides/${encodeURIComponent(g.editing.id)}`, { method: "DELETE" });
+    g.editing = null; g.selected = ""; g.loaded = false; await loadGuides();
+  });
+}
+
+function renderBrandImportPreview() {
+  const x = state.brandImport;
+  if (!x) return "";
+  if (x.loading) return `<div class="panel"><div class="panel-body"><p class="muted">엑셀을 읽는 중…</p></div></div>`;
+  if (x.done) {
+    return `<div class="panel"><div class="panel-head"><h2>공급사 엑셀 반영 결과</h2><button class="ghost small" data-brand-import-close>닫기</button></div><div class="panel-body">
+      <p>${x.done.rolledBack ? `<span class="danger-text">막힌 줄이 있어 아무것도 반영하지 않았습니다.</span> 아래 줄을 고쳐 다시 올려 주세요.` : `반영 ${money.format(x.done.applied.length)}곳`}${x.done.failed.length ? ` · <span class="danger-text">막힘 ${x.done.failed.length}곳</span>` : ""}${x.done.skipped.length ? ` · 건너뜀 ${x.done.skipped.length}줄` : ""}</p>
+      ${[...x.done.failed.map((f) => `<div class="danger-text">${h(f.row)}행 ${h(f.name || "")}: ${h(f.reason)}</div>`), ...x.done.skipped.map((f) => `<div class="muted">${h(f.row)}행 ${h(f.name || "")}: ${h(f.reason)}</div>`)].join("")}
+    </div></div>`;
+  }
+  const p = x.preview || { changes: [], skipped: [] };
+  const rows = p.changes.map((c) => `<tr><td>${h(c.row)}행</td><td>${h(c.name)}${c.ruleValidFrom ? `<div class="muted">규칙 ${h(c.ruleValidFrom)}부터</div>` : ""}</td>
+    <td>${c.diffs.map((d) => `<div><b>${h(d.header)}</b> ${h(d.from || "(빈칸)")} → <b>${h(d.to || "(빈칸)")}</b></div>`).join("")}${c.notes.map((n) => `<div class="muted">${h(n)}</div>`).join("")}</td></tr>`).join("");
+  return `<div class="panel"><div class="panel-head"><h2>공급사 엑셀 미리보기 <span class="muted">${h(x.fileName)}</span></h2>
+      <div class="toolbar"><button class="primary" data-brand-import-apply ${p.changes.length ? "" : "disabled"}>${p.changes.length}곳 반영</button><button class="ghost" data-brand-import-close>취소</button></div></div>
+    <div class="panel-body">
+      <p class="muted">빈칸은 바꾸지 않습니다. 아래 바뀌는 칸만 반영됩니다. 수수료·배송비는 '규칙 적용 시작일'이 있으면 그 날짜부터 새 규칙, 없으면 지금 규칙을 고칩니다.</p>
+      ${p.changes.length ? `<div class="table-wrap" style="max-height:420px"><table class="compact"><thead><tr><th>줄</th><th>공급사</th><th>바뀌는 칸</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p>바뀌는 칸이 없습니다.</p>`}
+      ${p.skipped.length ? `<h3 style="margin:12px 0 4px">건너뛴 줄 ${p.skipped.length}</h3>${p.skipped.map((f) => `<div class="danger-text">${h(f.row)}행 ${h(f.name || "")}: ${h(f.reason)}</div>`).join("")}` : ""}
+    </div></div>`;
+}
+
 function renderBrands() {
   const rules = filteredPromotionRules();
   const brandRows = filteredBrands();
   return `
-    ${pageHead("공급사", "카페24 공급사(= 정산 단위, 거래처 하나)별 정산 조건·계좌·공유 링크를 관리합니다. 한 공급사가 여러 브랜드를 운영할 수 있습니다.", `${state.admin?.role === "owner" ? `<button data-brand-info-upload>브랜드 설문 응답 올리기</button><input type="file" accept=".xlsx,.xls" data-brand-info-file hidden>` : ""}<button class="primary" data-new-brand>새 공급사</button>`)}
+    ${pageHead("공급사", "카페24 공급사(= 정산 단위, 거래처 하나)별 정산 조건·계좌·공유 링크를 관리합니다. 한 공급사가 여러 브랜드를 운영할 수 있습니다.", `${state.admin?.role === "owner" ? `<button data-brand-info-upload>브랜드 설문 응답 올리기</button><input type="file" accept=".xlsx,.xls" data-brand-info-file hidden>` : ""}${can("brands", "view") ? `<button data-brand-export title="전체 공급사 설정을 한 파일로">공급사 엑셀 내려받기</button>` : ""}${can("brands", "edit") ? `<label class="file-button"><input type="file" accept=".xlsx,.xls" data-brand-import-file hidden>공급사 엑셀 올리기</label>` : ""}<button class="primary" data-new-brand>새 공급사</button>`)}
+    ${renderBrandImportPreview()}
     ${renderSupplierCompare()}
     <section class="layout brands-layout">
       <div class="panel">
@@ -2446,18 +2691,18 @@ function renderPricesTable(priceTabs = "") {
               <option value="">전체 브랜드</option>
               ${state.brands.filter((b) => b.type === "brand").map((b) => `<option value="${b.id}" ${state.priceFilters.brandId === b.id ? "selected" : ""}>${h(b.name)}</option>`).join("")}
             </select>
-            <button type="button" data-download-price-template ${selectedBrand ? "" : "disabled"}>업로드 양식 다운로드</button>
+            <button type="button" data-download-price-template title="공급사를 고르지 않으면 전체 공급사 단가표가 한 파일로 받아집니다">${selectedBrand ? "이 공급사 엑셀 내려받기" : "전체 엑셀 내려받기"}</button>
             <label class="file-button">
               <input type="file" data-price-import-file accept=".xlsx,.xlsm,.xltx">
               Excel 선택
             </label>
-            <button type="button" data-upload-price-template ${selectedBrand ? "" : "disabled"}>엑셀 업로드 반영</button>
+            <button type="button" data-upload-price-template title="올리면 먼저 바뀌는 줄 수를 보여 주고, 확인하면 반영합니다">${selectedBrand ? "이 공급사 엑셀 올리기" : "전체 엑셀 올리기"}</button>
             ${can("prices", "edit") ? `<button type="button" data-fill-sale-price title="현재 판매가가 0원으로 저장된 줄(예전 빈칸 저장 버그)을 원판매가−할인금액으로 채웁니다. 0원 줄은 정산 단가표 매칭에서 빠집니다.">판매가 0원 줄 채우기</button>` : ""}
           </div>
         </div>
         <div class="panel-body" style="padding-bottom:0">
           <div class="notice">
-            ${selectedBrand ? `${h(selectedBrand.name)} 기준으로 현재 단가가 담긴 업로드 양식을 내려받아 수정 후 다시 업로드하면 일괄 수정됩니다.` : "브랜드를 선택하면 현재 단가가 담긴 Excel 양식을 내려받아 일괄 수정할 수 있습니다."}
+            ${selectedBrand ? `${h(selectedBrand.name)}의 현재 단가가 담긴 엑셀을 내려받아 고친 뒤 올리면 일괄 수정됩니다.` : "공급사를 고르지 않으면 전체 공급사 단가표를 한 파일로 내려받고, 고친 뒤 한 번에 올릴 수 있습니다('브랜드명' 칸으로 구분)."} 기존 줄의 빈칸은 '수정 없음'(기존 값 그대로)이고, 지우려면 '-'를 적습니다.
           </div>
           <div class="muted price-import-guide">기존 행 수정, 신규 추가, 개정추가, 삭제를 한 파일에서 같이 반영할 수 있습니다.</div>
           ${state.priceImportStatus ? `<div class="${state.priceImportStatus.kind === "error" ? "error-text" : "notice"}">${h(state.priceImportStatus.text)}${state.priceImportStatus.details?.length ? `<br>${state.priceImportStatus.details.map((item) => h(item)).join("<br>")}` : ""}</div>` : ""}
@@ -3572,7 +3817,7 @@ function renderPermissionGrid(admin) {
     group("자사몰관리", row("공급사", "brands") + row("단가표", "prices") + row("상품동기화", "productsync")),
     group("정산", row("월 정산 생성 · 월 정산 현황 · 월 마감", "settlement") + row("npb정산", "npb")),
     group("경영관리", row("KPI·손익", "kpi") + row("자금 (생산비 포함)", "cash") + info("계좌관리", "거래 › 거래처 관리 권한을 따릅니다")),
-    group("관리/설정", row("관리자", "admins") + row("이력", "audits") + row("아카이브", "archive") + info("확인 필요 · 메신저 공유 · 알림 설정 · 노션 기록", "대표만 볼 수 있습니다"))
+    group("관리/설정", row("관리자", "admins") + row("이력", "audits") + row("아카이브", "archive") + row("사용가이드 편집 (읽기는 누구나)", "guide") + info("확인 필요 · 메신저 공유 · 알림 설정 · 노션 기록", "대표만 볼 수 있습니다"))
   ].join("");
   const rest = state.menus.filter((m) => !used.has(m.key));
   if (rest.length) body += group("기타", rest.map((m) => row(m.label, m.key)).join(""));
@@ -3783,6 +4028,14 @@ function bindCurrentTab() {
   }
   if (state.tab === "npb") bindNpb();
   if (state.tab === "productsync") bindProductSync();
+  if (state.tab === "guide") bindGuide();
+  // 화면 제목 옆 '사용가이드' 바로가기
+  app.querySelectorAll("[data-guide-jump]").forEach((b) => b.addEventListener("click", () => {
+    guideState().selected = b.dataset.guideJump;
+    guideState().editing = null;
+    state.tab = "guide";
+    renderApp();
+  }));
 }
 
 function formObject(form) {
@@ -5406,12 +5659,10 @@ function bindPrices() {
     });
   });
   app.querySelector("[data-download-price-template]")?.addEventListener("click", () => {
-    if (!state.priceFilters.brandId) {
-      state.priceImportStatus = { kind: "error", text: "브랜드를 먼저 선택하세요." };
-      renderApp();
-      return;
-    }
-    location.href = `/api/price-entries/template?brandId=${encodeURIComponent(state.priceFilters.brandId)}`;
+    // 공급사를 안 고르면 전체 공급사 한 파일
+    location.href = state.priceFilters.brandId
+      ? `/api/price-entries/template?brandId=${encodeURIComponent(state.priceFilters.brandId)}`
+      : "/api/price-entries/template";
   });
   app.querySelector("[data-fill-sale-price]")?.addEventListener("click", async () => {
     const brandId = state.priceFilters.brandId || "";
@@ -5430,11 +5681,6 @@ function bindPrices() {
   app.querySelector("[data-upload-price-template]")?.addEventListener("click", async () => {
     const fileInput = app.querySelector("[data-price-import-file]");
     const file = fileInput?.files?.[0];
-    if (!state.priceFilters.brandId) {
-      state.priceImportStatus = { kind: "error", text: "브랜드를 먼저 선택하세요." };
-      renderApp();
-      return;
-    }
     if (!file) {
       state.priceImportStatus = { kind: "error", text: "업로드할 Excel 파일을 선택하세요." };
       renderApp();
@@ -5442,14 +5688,18 @@ function bindPrices() {
     }
     try {
       const fileBase64 = await readFileAsBase64(file);
-      const response = await api("/api/price-entries/import", {
-        method: "POST",
-        body: {
-          brandId: state.priceFilters.brandId,
-          fileName: file.name,
-          fileBase64
-        }
-      });
+      const reqBody = { brandId: state.priceFilters.brandId || "", fileName: file.name, fileBase64 };
+      // 먼저 미리 보고(아무것도 저장 안 함), 확인하면 반영
+      const preview = await api("/api/price-entries/import", { method: "POST", body: { ...reqBody, dryRun: true } });
+      const p = preview.result || {};
+      if (!(p.created || p.updated || p.revised || p.deleted)) {
+        state.priceImportStatus = { kind: "ok", text: "바뀌는 줄이 없습니다(파일 값이 지금 단가표와 같음)." };
+        renderApp();
+        return;
+      }
+      const lines = (preview.perBrand || []).slice(0, 20).map((b) => `· ${b.brandName}: 신규 ${b.created} · 수정 ${b.updated} · 개정 ${b.revised} · 삭제 ${b.deleted}`).join("\n");
+      if (!confirm(`단가표에 반영합니다.\n신규 ${p.created} · 수정 ${p.updated} · 개정 ${p.revised} · 삭제 ${p.deleted}\n\n${lines}${(preview.perBrand || []).length > 20 ? "\n…" : ""}`)) return;
+      const response = await api("/api/price-entries/import", { method: "POST", body: reqBody });
       const result = response.result || {};
       state.priceImportStatus = {
         kind: "ok",
@@ -5505,6 +5755,35 @@ function bindBrands() {
     state.brandFilterQ = value;
   });
   bindSupplierCompare();
+  app.querySelector("[data-brand-export]")?.addEventListener("click", () => { location.href = "/api/brands/export"; });
+  app.querySelector("[data-brand-import-file]")?.addEventListener("change", async (event) => {
+    const file = event.currentTarget.files?.[0];
+    if (!file) return;
+    try {
+      const fileBase64 = await readFileAsBase64(file);
+      state.brandImport = { loading: true, fileName: file.name };
+      renderApp();
+      const preview = await api("/api/brands/import", { method: "POST", body: { fileName: file.name, fileBase64 } });
+      state.brandImport = { fileName: file.name, fileBase64, preview };
+    } catch (error) {
+      state.brandImport = null;
+      showToast(error.message, "error");
+    }
+    renderApp();
+  });
+  app.querySelectorAll("[data-brand-import-close]").forEach((b) => b.addEventListener("click", () => { state.brandImport = null; renderApp(); }));
+  app.querySelector("[data-brand-import-apply]")?.addEventListener("click", async () => {
+    const x = state.brandImport;
+    if (!x?.preview?.changes?.length) return;
+    if (!confirm(`공급사 ${x.preview.changes.length}곳의 설정을 엑셀 값으로 바꿉니다.`)) return;
+    try {
+      const done = await api("/api/brands/import", { method: "POST", body: { fileName: x.fileName, fileBase64: x.fileBase64, apply: true } });
+      state.brandImport = { fileName: x.fileName, done };
+      if (done.rolledBack) showToast(`막힌 줄이 있어 아무것도 반영하지 않았습니다(${done.failed.length}곳). 고친 뒤 다시 올려 주세요.`, "error");
+      else showToast(`공급사 ${done.applied.length}곳을 반영했습니다.`);
+      await refreshAndRender();
+    } catch (error) { showToast(error.message, "error"); }
+  });
   // 공급사 수정 화면의 카페24 상품 요약에 쓰는 마지막 가격 점검 결과(상품동기화 권한이 있을 때만)
   if (can("productsync", "view") && state.productSync && !state.productSync.priceAudit?.loaded && !state.productSync.priceAudit?.loading) {
     loadPriceAudit().then(() => { if (state.tab === "brands") renderApp(); });

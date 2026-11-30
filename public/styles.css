@@ -3181,3 +3181,23 @@ tbody tr:hover td.sticky, .requests-table tbody tr:hover td:nth-child(-n+2) { ba
 .rcv-item.focus { border-color: var(--accent, #2563eb); }
 .rcv-item .rcv-form { margin-top: 8px; }
 .rcv-recent { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+
+/* 사용가이드 */
+.guide-layout { grid-template-columns: minmax(220px, 280px) minmax(0, 1fr); }
+@media (max-width: 900px) { .guide-layout { grid-template-columns: minmax(0, 1fr); } }
+.guide-list { display: flex; flex-direction: column; gap: 4px; }
+.guide-item { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; border: 1px solid transparent; background: transparent; border-radius: 8px; padding: 8px 10px; cursor: pointer; }
+.guide-item:hover { background: var(--panel-hover, rgba(0,0,0,.03)); }
+.guide-item.active { border-color: var(--primary); background: var(--primary-weak); }
+.guide-item small { font-size: 12px; }
+.guide-body { line-height: 1.7; font-size: 14px; }
+.guide-body h2 { font-size: 18px; margin: 20px 0 8px; }
+.guide-body h3 { font-size: 16px; margin: 18px 0 6px; }
+.guide-body h4 { font-size: 14px; margin: 14px 0 4px; }
+.guide-body ul, .guide-body ol { padding-left: 20px; margin: 6px 0 10px; }
+.guide-body code { background: rgba(0,0,0,.05); padding: 1px 5px; border-radius: 4px; font-size: 13px; }
+.guide-fig { margin: 12px 0; }
+.guide-fig img { max-width: 100%; border: 1px solid var(--line); border-radius: 8px; }
+.guide-fig figcaption { font-size: 12px; color: var(--muted); margin-top: 4px; }
+.guide-note { margin: 8px 0; }
+.guide-link { margin-right: 4px; }

@@ -22,6 +22,8 @@ import { createProductSyncService } from "./lib/product-sync-service.mjs";
 import * as priceModel from "./lib/price-model.mjs";
 import { createPriceAudit } from "./lib/price-audit.mjs";
 import * as cafe24Suppliers from "./lib/cafe24-suppliers.mjs";
+import * as supplierSheet from "./lib/supplier-sheet.mjs";
+import { DEFAULT_GUIDES } from "./lib/guide-defaults.mjs";
 import { createErpStore } from "./lib/erp-store.mjs";
 import * as payments from "./lib/payment-requests.mjs";
 import * as cashReport from "./lib/cash-report.mjs";
@@ -2308,7 +2310,142 @@ const PAYMENT_SETTING_DEFAULTS = {
   withdrawAccounts: payments.DEFAULT_WITHDRAW_ACCOUNTS
 };
 
-// 한국 시간 기준 오늘 (서버는 UTC 로 돈다).
+// 공급사(브랜드) 수정 — 화면 저장(PUT)과 엑셀 일괄 수정이 같은 검사·계약 규칙 이력 처리를 거친다.
+// body 에 있는 칸만 바꾼다. 검사에서 막히면 brand 를 건드리기 전에 400 을 던진다.
+function applyBrandEdit(db, actor, brand, body, summary = "") {
+  const before = { ...brand };
+  // 카페24 연결 검사는 brand 를 고치기 전에 한다 — 검사에서 막혔는데 반쯤 고친 값이 캐시에 남으면
+  // 다른 요청의 저장 때 같이 기록된다. 코드는 바뀔 때만 검사한다(예전 이름 연결 공급사도 다른 칸은 저장되게).
+  const nextCode = "cafe24Supplier" in body && String(body.cafe24Supplier || "").trim().toUpperCase() !== String(before.cafe24Supplier || "").toUpperCase()
+    ? cleanSupplierCode(body.cafe24Supplier) : String(before.cafe24Supplier || "");
+  const nextShop = "cafe24ShopNo" in body ? cleanShopNo(body.cafe24ShopNo) : (before.cafe24ShopNo || null);
+  const nextActive = "isActive" in body ? !(body.isActive === false || body.isActive === "false") : before.isActive !== false;
+  const nextType = "type" in body ? body.type : before.type;
+  // 관리명은 겹치면 안 된다(단가표 전체 엑셀이 '브랜드명' 칸으로 공급사를 찾는다).
+  const nextName = "name" in body ? String(body.name || "").trim() : before.name;
+  if (nextName !== before.name && db.brands.some((b) => b.id !== brand.id && String(b.name || "").trim() === nextName)) {
+    throw Object.assign(new Error(`관리명 '${nextName}'은 이미 다른 공급사가 쓰고 있습니다.`), { status: 400 });
+  }
+  if (nextCode !== String(before.cafe24Supplier || "") || nextShop !== (before.cafe24ShopNo || null) || nextActive !== (before.isActive !== false) || nextType !== before.type) {
+    assertNoCodeClash(db, { id: brand.id, cafe24Supplier: nextCode, cafe24ShopNo: nextShop, isActive: nextActive, type: nextType });
+  }
+  for (const key of [
+    "name",
+    "type",
+    "settlementType",
+    "commissionRate",
+    "hasReceivable",
+    "receivableTotal",
+    "consignmentDueDay",
+    "shippingPolicyType",
+    "shippingFlatFee",
+    "shippingThresholdAmount",
+    "shippingThresholdFee",
+    "shippingThresholdBase",
+    "settlementDateBasis",
+    "payAfterShipping",
+    "isActive",
+    "starred",
+    "businessName",
+    "businessNumber",
+    "representativeName",
+    "bankName",
+    "bankAccount",
+    "accountHolder",
+    "depositorName",
+    "cutoffNote",
+    "cutoffType",
+    "cutoffHour",
+    "requiredMemo",
+    "googleSheetUrl",
+    "cafe24Supplier",
+    "bankLabel",
+    "transferAccountId",
+    "withdrawMemo",
+    "partnerCode",
+    "businessUnit",
+    "priceBasis",
+    "claimKind",
+    "claimNote",
+    "shipContactPhone",
+    "shipContactEmail",
+    "shipSmsMode",
+    "shipMailMode",
+    "shipSmsTemplateId",
+    "shipMailTemplateId"
+  ]) {
+    if (key in body) brand[key] = body[key];
+  }
+  // 출고 알림: 모드 검사, '자동'을 켠 시각을 남겨 그 뒤 입금완료 건만 자동으로 보낸다.
+  for (const [modeKey, sinceKey] of [["shipSmsMode", "shipSmsAutoSince"], ["shipMailMode", "shipMailAutoSince"]]) {
+    if (!(modeKey in body)) continue;
+    if (!shipNotify.SHIP_MODES[brand[modeKey]]) brand[modeKey] = "off";
+    if (brand[modeKey] === "auto" && before[modeKey] !== "auto") brand[sinceKey] = now();
+    if (brand[modeKey] !== "auto") brand[sinceKey] = "";
+  }
+  // 택배 발주양식 설정(보내는 분 고정값)
+  if ("shipFormEnabled" in body) {
+    brand.shipForm = {
+      enabled: body.shipFormEnabled === true || body.shipFormEnabled === "true" || body.shipFormEnabled === "on",
+      senderName: String(body.shipFormSenderName || "").trim().slice(0, 60),
+      senderPhone: String(body.shipFormSenderPhone || "").trim().slice(0, 30),
+      senderAddress: String(body.shipFormSenderAddress || "").trim().slice(0, 200),
+      fileLabel: String(body.shipFormFileLabel || `${brand.name} 발주서`).trim().slice(0, 60)
+    };
+  }
+  for (const k of ["shipFormEnabled", "shipFormSenderName", "shipFormSenderPhone", "shipFormSenderAddress", "shipFormFileLabel"]) delete brand[k];
+  if ("shipContactPhone" in body) brand.shipContactPhone = String(body.shipContactPhone || "").replace(/[^\d-]/g, "").slice(0, 20);
+  if ("shipContactEmail" in body) brand.shipContactEmail = String(body.shipContactEmail || "").trim().slice(0, 120);
+  // 채권 종류: rehab(회생채권 — 계획표 채권자), separate(회생채권 아님·별도 변제), cash-only(계획표 현금변제만, 차감 없음), none(채권자 아님)
+  if ("claimKind" in body && !["", "rehab", "separate", "cash-only", "none"].includes(brand.claimKind)) brand.claimKind = "";
+  if ("claimNote" in body) brand.claimNote = String(body.claimNote || "").slice(0, 300);
+  if ("withdrawMemo" in body) brand.withdrawMemo = String(body.withdrawMemo || "").trim();
+  if ("businessUnit" in body && !BUSINESS_UNITS[brand.businessUnit]) brand.businessUnit = "";
+  applyTransferAccount(db, brand);
+  if ("autoCreateRequests" in body) {
+    brand.autoCreateRequests = body.autoCreateRequests === true || body.autoCreateRequests === "true";
+  }
+  if (brand.priceBasis !== "catalog") brand.priceBasis = "cafe24";
+  // 카페24 공급사 연결은 코드(S…)로만 한다(위에서 검사한 값) — docs/supplier-model.md
+  brand.cafe24Supplier = nextCode;
+  brand.cafe24ShopNo = nextShop;
+  if ("operatedBrands" in body) brand.operatedBrands = cleanOperatedBrands(body.operatedBrands);
+  brand.commissionRate = number(brand.commissionRate);
+  brand.receivableTotal = number(brand.receivableTotal);
+  brand.hasReceivable = brand.hasReceivable === true || brand.hasReceivable === "true";
+  if (!settlementTypes.has(brand.settlementType)) brand.settlementType = "prepay_fee";
+  if (!settlementDateBases.has(brand.settlementDateBasis)) {
+    brand.settlementDateBasis = brandSettlementDateBasis(brand);
+  }
+  brand.payAfterShipping = brand.payAfterShipping === true || brand.payAfterShipping === "true";
+  Object.assign(brand, normalizeShippingPolicy(brand, before));
+
+  // 계약 규칙 변경: ruleValidFrom 이 오면 덮어쓰지 않고 그 날짜의 버전을
+  // 새로 쌓는다. 같은 날짜가 이미 있으면 그 버전을 고쳐 쓴다(오타 정정).
+  // 그러고 나서 최상위 필드를 "오늘 유효한 버전"으로 되돌린다 — 미래로
+  // 예약한 변경이 지금 만드는 입금요청에 당겨 적용되면 안 되기 때문.
+  const ruleValidFrom = dateOnly(body.ruleValidFrom);
+  if (ruleValidFrom) {
+    if (!Array.isArray(brand.ruleHistory)) brand.ruleHistory = [];
+    const existing = brand.ruleHistory.find((item) => item.validFrom === ruleValidFrom);
+    if (existing) {
+      Object.assign(existing, pickBrandRuleFields(brand), { note: String(body.ruleNote ?? existing.note ?? "") });
+    } else {
+      brand.ruleHistory.push(buildBrandRule(brand, ruleValidFrom, body.ruleNote || ""));
+    }
+    brand.ruleHistory.sort((a, b) => String(a.validFrom).localeCompare(String(b.validFrom)));
+    syncBrandCurrentRules(brand);
+  } else if (Array.isArray(brand.ruleHistory) && brand.ruleHistory.length) {
+    // 시작일 없이 규칙을 고치면 "지금 유효한 버전"을 그 자리에서 수정한 것으로 본다.
+    const current = brandRuleAt(brand, now());
+    if (current) Object.assign(current, pickBrandRuleFields(brand));
+  }
+
+  brand.updatedAt = now();
+  addAudit(db, actor, "update", "brand", brand.id, summary || `${brand.name} 브랜드 수정`, before, brand);
+  return before;
+}
+
 // 대조에서 기본으로 빼는 내부용 카페24 공급사(우프배송사입·개인결제창·우프테스트계정). 화면에서 바꿀 수 있다.
 const DEFAULT_IGNORED_SUPPLIERS = ["S00000PP", "S0000CBC", "S0000CAF"];
 
@@ -2398,6 +2535,7 @@ function kstDateOf(iso) {
   return Number.isFinite(t) ? new Date(t + 9 * 3600 * 1000).toISOString().slice(0, 10) : "";
 }
 
+// 한국 시간 기준 오늘 (서버는 UTC 로 돈다).
 function kstToday() {
   return new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
 }
@@ -2751,12 +2889,16 @@ function priceWorkbookRows(db, brand) {
   }));
 }
 
+// brand 가 없으면 단가표가 있는 모든 공급사(참고시트 포함)를 한 파일로 — '브랜드명' 칸으로 구분한다.
 async function buildPriceWorkbookTemplate(db, brand) {
   const tmpBase = path.join(os.tmpdir(), `wooofpay-price-template-${crypto.randomBytes(8).toString("hex")}`);
   const inputPath = `${tmpBase}.json`;
   const outputPath = `${tmpBase}.xlsx`;
+  const rows = brand ? priceWorkbookRows(db, brand)
+    : db.brands.slice().sort((a, b) => (a.type === "reference") - (b.type === "reference") || String(a.name).localeCompare(String(b.name), "ko"))
+      .flatMap((b) => priceWorkbookRows(db, b));
   try {
-    await writeFile(inputPath, JSON.stringify({ brandName: brand.name, rows: priceWorkbookRows(db, brand) }, null, 2), "utf8");
+    await writeFile(inputPath, JSON.stringify({ brandName: brand ? brand.name : "전체(브랜드명 칸으로 구분)", rows }, null, 2), "utf8");
     await runPriceWorkbookScript(["export", "--input", inputPath, "--output", outputPath]);
     return await readFile(outputPath);
   } finally {
@@ -6098,7 +6240,9 @@ const MENU_REGISTRY = [
   // v2 판매: 주문접수 → 명세서 → 업체전달 → 청구·계산서 → 입금확인.
   { key: "sales", label: "판매", actions: ["view", "create", "edit", "invoice", "receive"] },
   // v2 생산: 원부자재 재고·제품 구성(BOM)·생산 기록.
-  { key: "stock", label: "생산·재고", actions: ["view", "edit"] }
+  { key: "stock", label: "생산·재고", actions: ["view", "edit"] },
+  // 사용가이드: 읽기는 로그인한 누구나(권한 없음), 글·이미지·양식 편집만 권한.
+  { key: "guide", label: "사용가이드", actions: ["edit"] }
 ];
 
 const ACTION_LABELS = {
@@ -6807,6 +6951,13 @@ function applyImportedPriceWorkbook(db, actor, brand, rows) {
       errors.push(`${row.rowNumber}행: 브랜드명이 선택한 브랜드와 다릅니다.`);
       continue;
     }
+    // 숫자 칸에 숫자가 아닌 글자(엑셀 읽기에서 표시해 둠)
+    const badNumber = ["supplyPrice", "originalPrice", "discountPrice", "salePrice"].find((k) => typeof row[k] === "string" && row[k].startsWith("__invalid__:"));
+    if (badNumber) {
+      const label = { supplyPrice: "공급가", originalPrice: "원판매가", discountPrice: "할인가", salePrice: "현재판매가" }[badNumber];
+      errors.push(`${row.rowNumber}행: ${label} '${row[badNumber].slice(12)}'는 숫자가 아닙니다.`);
+      continue;
+    }
     if (action === "delete") {
       if (!row.entryId) {
         errors.push(`${row.rowNumber}행: 삭제는 entryId가 필요합니다.`);
@@ -6824,6 +6975,46 @@ function applyImportedPriceWorkbook(db, actor, brand, rows) {
       }
       nextDb.priceEntries.splice(index, 1);
       result.deleted += 1;
+      continue;
+    }
+
+    // '수정' 줄이 기존 단가 이력(entryId)을 가리키면 빈칸은 수정 없음(기존 값 유지), '-' 는 지움.
+    const existingEntry = action !== "revise" && action !== "create" && row.entryId
+      ? (nextDb.priceEntries || []).find((item) => item.id === row.entryId && item.brandId === brand.id) || null
+      : null;
+    if (existingEntry) {
+      const keep = (value, current) => (value === null || value === undefined || String(value).trim() === "" ? current : String(value).trim() === "-" ? "" : value);
+      const priceInput = {
+        originalPrice: keep(row.originalPrice, existingEntry.originalPrice ?? existingEntry.consumerPrice),
+        discountPrice: keep(row.discountPrice, existingEntry.discountPrice),
+        salePrice: keep(row.salePrice, existingEntry.salePrice)
+      };
+      const patch = {
+        itemCode: String(keep(row.itemCode, existingEntry.itemCode) || "").trim(),
+        itemName: String(keep(row.itemName, existingEntry.itemName) || "").trim(),
+        spec: String(keep(row.spec, existingEntry.spec) || "").trim(),
+        unit: String(keep(row.unit, existingEntry.unit) || "").trim(),
+        barcode: String(keep(row.barcode, existingEntry.barcode) || "").trim(),
+        supplyPrice: number(keep(row.supplyPrice, existingEntry.supplyPrice)),
+        ...normalizePriceFields(priceInput),
+        effectiveFrom: dateOnly(row.effectiveFrom) || existingEntry.effectiveFrom || kstToday(),
+        effectiveTo: String(row.effectiveTo || "").trim() === "-" ? "" : dateOnly(row.effectiveTo) || existingEntry.effectiveTo || "",
+        note: String(keep(row.note, existingEntry.note) || "").trim(),
+        isActive: row.isActive === null || row.isActive === undefined ? existingEntry.isActive !== false : row.isActive !== false && row.isActive !== "false"
+      };
+      // 사람이 고치는 칸만 비교한다(계산해 채우는 consumerPrice·currentSalePrice 는 예전 줄에 없을 수 있음).
+      const before = normalizePriceFields(existingEntry);
+      const was = { ...existingEntry, originalPrice: before.originalPrice, discountPrice: before.discountPrice, salePrice: before.salePrice };
+      const changed = ["itemCode", "itemName", "spec", "unit", "barcode", "supplyPrice", "originalPrice", "discountPrice", "salePrice", "effectiveFrom", "effectiveTo", "note", "isActive"]
+        .some((key) => (typeof patch[key] === "number"
+          ? number(was[key]) !== number(patch[key])
+          : String(was[key] ?? "") !== String(patch[key] ?? "")));
+      if (changed) {
+        Object.assign(existingEntry, patch, { updatedAt: now() });
+        result.updated += 1;
+      } else {
+        result.skipped += 1;
+      }
       continue;
     }
 
@@ -8442,6 +8633,144 @@ async function routeApi(req, res, url) {
     return;
   }
 
+  // --- 사용가이드: 메뉴별 사용법(글·이미지·양식 파일). 읽기는 누구나, 편집은 guide 편집 권한 ----------
+  // 저장된 글(erp guides)이 기본 글(lib/guide-defaults.mjs)보다 우선한다. 기본 글 이미지·양식은 guide-assets/ 폴더.
+  if (pathname === "/api/guides" && method === "GET") {
+    const saved = await erp.list("guides");
+    const byId = new Map(saved.map((g) => [g.id, g]));
+    const guides = [
+      ...DEFAULT_GUIDES.map((d) => (byId.has(d.id) ? { ...byId.get(d.id), builtin: true } : { ...d, builtin: true, isDefault: true })),
+      ...saved.filter((g) => !DEFAULT_GUIDES.some((d) => d.id === g.id))
+    ].filter((g) => !g.deleted).sort((a, b) => (a.order ?? 50) - (b.order ?? 50) || String(a.title).localeCompare(String(b.title), "ko"));
+    sendJson(res, 200, { guides, canEdit: can(actor, "guide", "edit") });
+    return;
+  }
+  const guideAsset = pathname.match(/^\/api\/guides\/assets\/([A-Za-z0-9._-]+)$/);
+  if (guideAsset && method === "GET") {
+    const file = path.join(__dirname, "guide-assets", guideAsset[1]);
+    let buffer;
+    try { buffer = await readFile(file); } catch { sendJson(res, 404, { error: "파일이 없습니다." }); return; }
+    const ext = path.extname(file).toLowerCase();
+    const type = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".pdf": "application/pdf" }[ext] || "application/octet-stream";
+    sendBuffer(res, 200, buffer, type, ext === ".xlsx" || ext === ".pdf" ? { "content-disposition": contentDisposition(url.searchParams.get("name") || guideAsset[1]) } : { "cache-control": "private, max-age=3600" });
+    return;
+  }
+  const guideFile = pathname.match(/^\/api\/guides\/files\/([^/]+)$/);
+  if (guideFile && method === "GET") {
+    const file = await erp.getFile(guideFile[1]);
+    // 가이드에 올린 파일만(다른 메뉴 첨부는 그 메뉴 권한으로만 받는다)
+    if (!file || file.ownerCollection !== "guides") { sendJson(res, 404, { error: "파일을 찾을 수 없습니다." }); return; }
+    // 그림(png·jpg·gif·webp)만 화면에 바로 보여 준다. svg 등 스크립트가 들 수 있는 파일은 내려받기로.
+    const inline = /^image\/(png|jpe?g|gif|webp)$/i.test(file.type || "");
+    sendBuffer(res, 200, file.buffer, inline ? file.type : "application/octet-stream",
+      { "x-content-type-options": "nosniff", ...(inline ? { "cache-control": "private, max-age=3600" } : { "content-disposition": contentDisposition(file.name || "file") }) });
+    return;
+  }
+  if (pathname === "/api/guides/files" && method === "POST") {
+    if (!requirePermission(actor, res, "guide", "edit", "사용가이드 편집 권한이 없습니다.")) return;
+    const body = await readBody(req);
+    const buffer = Buffer.from(String(body.fileBase64 || ""), "base64");
+    if (!buffer.length) { sendJson(res, 400, { error: "파일이 비어 있습니다." }); return; }
+    if (buffer.length > 15 * 1024 * 1024) { sendJson(res, 400, { error: "파일은 15MB 이하만 올릴 수 있습니다." }); return; }
+    const fileId = id("gfile");
+    const name = String(body.fileName || "file").slice(0, 120);
+    await erp.putFile({ id: fileId, ownerCollection: "guides", ownerId: String(body.guideId || ""), name, type: String(body.type || ""), buffer });
+    sendJson(res, 200, { file: { id: fileId, name, type: String(body.type || ""), url: `/api/guides/files/${fileId}` } });
+    return;
+  }
+  const guideMatch = pathname.match(/^\/api\/guides\/([A-Za-z0-9_-]+)$/);
+  if (guideMatch && (method === "PUT" || method === "DELETE")) {
+    if (!requirePermission(actor, res, "guide", "edit", "사용가이드 편집 권한이 없습니다.")) return;
+    const gid = guideMatch[1];
+    const builtin = DEFAULT_GUIDES.find((d) => d.id === gid);
+    if (method === "DELETE") {
+      // 기본 글은 지우면 기본 내용으로 돌아가고, 직접 만든 글은 지운다.
+      const saved = await erp.get("guides", gid);
+      await erp.remove("guides", gid);
+      // 그 가이드에 올렸던 파일도 지운다(글 본문·첨부에 쓰인 것)
+      const usedIds = new Set(String(JSON.stringify(saved || {})).match(/gfile_[0-9a-f]+/g) || []);
+      for (const fid of usedIds) await erp.removeFile(fid).catch(() => {});
+      addAudit(db, actor, "delete", "guide", gid, builtin ? `사용가이드 '${builtin.title}' 기본 내용으로 되돌림` : `사용가이드 ${gid} 삭제`, null, null);
+      await writeDb(db);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+    const body = await readBody(req);
+    const title = String(body.title || "").trim().slice(0, 80);
+    if (!title) { sendJson(res, 400, { error: "제목을 적어 주세요." }); return; }
+    const attachments = (Array.isArray(body.attachments) ? body.attachments : []).slice(0, 30)
+      .map((a) => ({ name: String(a?.name || "").slice(0, 120), url: String(a?.url || "") }))
+      .filter((a) => a.name && /^\/api\/guides\/(files|assets)\//.test(a.url));
+    const record = {
+      id: gid,
+      title,
+      menu: String(body.menu || "").slice(0, 40),
+      order: Number.isFinite(Number(body.order)) ? Number(body.order) : builtin?.order ?? 50,
+      body: String(body.body || "").slice(0, 100000),
+      attachments,
+      updatedAt: now(),
+      updatedBy: actor.name || actor.email || ""
+    };
+    await erp.put("guides", record);
+    addAudit(db, actor, "update", "guide", gid, `사용가이드 '${title}' 저장`, null, null);
+    await writeDb(db);
+    sendJson(res, 200, { guide: record });
+    return;
+  }
+
+  // --- 공급사 일괄 엑셀: 전체 공급사 한 파일 내려받기 / 고쳐서 한 번에 올리기 ------------------
+  // 빈칸 = 수정 없음. 올리면 바뀌는 칸을 먼저 보여 주고(apply 없이), apply=true 로 다시 올리면 반영한다.
+  if (pathname === "/api/brands/export" && method === "GET") {
+    if (!requirePermission(actor, res, "brands", "view")) return;
+    const list = db.brands.slice().sort((a, b) => (a.type === "reference") - (b.type === "reference")
+      || (a.isActive === false) - (b.isActive === false) || String(a.name).localeCompare(String(b.name), "ko"));
+    const buffer = await buildRowsXlsx("공급사", supplierSheet.SUPPLIER_HEADERS, supplierSheet.exportSupplierRows(list), supplierSheet.SUPPLIER_NOTES);
+    sendBuffer(res, 200, buffer, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      { "content-disposition": contentDisposition(`공급사_${kstToday()}.xlsx`) });
+    return;
+  }
+  if (pathname === "/api/brands/import" && method === "POST") {
+    if (!requirePermission(actor, res, "brands", "edit")) return;
+    const body = await readBody(req);
+    let rows;
+    try {
+      rows = await parseUploadedXlsxRows(body);
+    } catch (error) {
+      sendJson(res, 400, { error: error.message || "Excel 파일을 읽지 못했습니다." });
+      return;
+    }
+    if (rows.length && !("ID" in rows[0]) && !("공급사 관리명" in rows[0])) {
+      sendJson(res, 400, { error: "공급사 엑셀 양식이 아닙니다. [엑셀 내려받기]로 받은 파일을 고쳐서 올려 주세요." });
+      return;
+    }
+    const plan = supplierSheet.planSupplierImport(rows, db.brands);
+    if (body.apply !== true) {
+      sendJson(res, 200, { preview: true, ...plan });
+      return;
+    }
+    // 사본에 모두 적용해 보고, 하나라도 막히면 아무것도 저장하지 않는다(앞줄 변경 때문에 뒷줄이 막히는 경우 포함).
+    const next = structuredClone(db);
+    const applied = [];
+    const failed = [];
+    for (const change of plan.changes) {
+      const brand = next.brands.find((b) => b.id === change.brandId);
+      if (!brand) continue;
+      try {
+        applyBrandEdit(next, actor, brand, change.body, `${brand.name} 공급사 엑셀 일괄 수정: ${change.diffs.map((d) => d.header).join(", ")}`);
+        applied.push({ row: change.row, name: brand.name, count: change.diffs.length });
+      } catch (error) {
+        failed.push({ row: change.row, name: change.name, reason: error.message });
+      }
+    }
+    if (failed.length) {
+      sendJson(res, 200, { applied: [], failed, skipped: plan.skipped, rolledBack: true });
+      return;
+    }
+    if (applied.length) await writeDb(next);
+    sendJson(res, 200, { applied, failed, skipped: plan.skipped });
+    return;
+  }
+
   // --- 카페24 공급사 목록 ↔ ERP 공급사 대조 (docs/supplier-model.md) -----------------
   // 카페24 앱에 공급사 읽기 권한이 없어, 관리자에서 내려받은 공급사 목록(CSV/엑셀)을 올려 쓴다.
   if (pathname === "/api/cafe24-suppliers" && method === "GET") {
@@ -8545,9 +8874,10 @@ async function routeApi(req, res, url) {
 
   if (pathname === "/api/price-entries/template" && method === "GET") {
     const brandId = url.searchParams.get("brandId") || "";
-    const brand = db.brands.find((item) => item.id === brandId && item.type === "brand");
-    if (!brand) {
-      sendJson(res, 400, { error: "브랜드를 먼저 선택하세요." });
+    // brandId 가 없으면 전체 공급사 한 파일
+    const brand = brandId ? db.brands.find((item) => item.id === brandId) : null;
+    if (brandId && !brand) {
+      sendJson(res, 400, { error: "공급사를 찾지 못했습니다." });
       return;
     }
     const workbook = await buildPriceWorkbookTemplate(db, brand);
@@ -8556,7 +8886,7 @@ async function routeApi(req, res, url) {
       200,
       workbook,
       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      { "content-disposition": contentDisposition(`${brand.name}-단가업로드양식.xlsx`) }
+      { "content-disposition": contentDisposition(brand ? `${brand.name}-단가업로드양식.xlsx` : `단가표_전체_${kstToday()}.xlsx`) }
     );
     return;
   }
@@ -8819,11 +9149,6 @@ async function routeApi(req, res, url) {
 
   if (pathname === "/api/price-entries/import" && method === "POST") {
     const body = await readBody(req);
-    const brand = db.brands.find((item) => item.id === body.brandId);
-    if (!brand) {
-      sendJson(res, 400, { error: "브랜드를 먼저 선택하세요." });
-      return;
-    }
     let rows;
     try {
       rows = await parsePriceWorkbookUpload(body);
@@ -8831,13 +9156,47 @@ async function routeApi(req, res, url) {
       sendJson(res, 400, { error: error.message || "Excel 파일을 읽지 못했습니다." });
       return;
     }
-    const applied = applyImportedPriceWorkbook(db, actor, brand, rows);
-    if (!applied.ok) {
-      sendJson(res, 400, { error: "업로드 파일에 반영할 수 없는 행이 있습니다.", details: applied.errors });
+    // 공급사를 고르면 그 공급사만, 안 고르면 '브랜드명' 칸으로 나눠 전체를 한 번에.
+    const groups = new Map();
+    const errors = [];
+    if (body.brandId) {
+      const brand = db.brands.find((item) => item.id === body.brandId);
+      if (!brand) {
+        sendJson(res, 400, { error: "공급사를 먼저 선택하세요." });
+        return;
+      }
+      groups.set(brand.id, { brand, rows });
+    } else {
+      for (const row of rows) {
+        const name = String(row.brandName || "").trim();
+        const matches = db.brands.filter((b) => b.name === name);
+        if (!name) { errors.push(`${row.rowNumber}행: 브랜드명이 비어 있습니다.`); continue; }
+        if (matches.length !== 1) { errors.push(`${row.rowNumber}행: 브랜드명 '${name}'${matches.length ? "이 여러 공급사와 겹칩니다" : "에 맞는 공급사가 없습니다"}.`); continue; }
+        if (!groups.has(matches[0].id)) groups.set(matches[0].id, { brand: matches[0], rows: [] });
+        groups.get(matches[0].id).rows.push(row);
+      }
+    }
+    // 모든 공급사를 한 번에 확인해, 하나라도 틀리면 아무것도 반영하지 않는다.
+    let nextDb = db;
+    const perBrand = [];
+    for (const { brand, rows: list } of groups.values()) {
+      const applied = applyImportedPriceWorkbook(nextDb, actor, brand, list);
+      if (!applied.ok) { errors.push(...applied.errors.map((e) => `${brand.name} ${e}`)); continue; }
+      nextDb = applied.db;
+      const r = applied.result;
+      if (r.created || r.updated || r.revised || r.deleted) perBrand.push({ brandName: brand.name, ...r });
+    }
+    if (errors.length) {
+      sendJson(res, 400, { error: "업로드 파일에 반영할 수 없는 행이 있습니다.", details: errors.slice(0, 50) });
       return;
     }
-    await writeDb(applied.db);
-    sendJson(res, 200, { result: applied.result });
+    const total = perBrand.reduce((t, r) => ({ created: t.created + r.created, updated: t.updated + r.updated, revised: t.revised + r.revised, deleted: t.deleted + r.deleted }), { created: 0, updated: 0, revised: 0, deleted: 0 });
+    if (body.dryRun === true) {
+      sendJson(res, 200, { preview: true, result: total, perBrand });
+      return;
+    }
+    if (perBrand.length) await writeDb(nextDb);
+    sendJson(res, 200, { result: total, perBrand });
     return;
   }
 
@@ -9471,131 +9830,7 @@ async function routeApi(req, res, url) {
       sendJson(res, 404, { error: "브랜드를 찾을 수 없습니다." });
       return;
     }
-    const before = { ...brand };
-    // 카페24 연결 검사는 brand 를 고치기 전에 한다 — 검사에서 막혔는데 반쯤 고친 값이 캐시에 남으면
-    // 다른 요청의 저장 때 같이 기록된다. 코드는 바뀔 때만 검사한다(예전 이름 연결 공급사도 다른 칸은 저장되게).
-    const nextCode = "cafe24Supplier" in body && String(body.cafe24Supplier || "").trim().toUpperCase() !== String(before.cafe24Supplier || "").toUpperCase()
-      ? cleanSupplierCode(body.cafe24Supplier) : String(before.cafe24Supplier || "");
-    const nextShop = "cafe24ShopNo" in body ? cleanShopNo(body.cafe24ShopNo) : (before.cafe24ShopNo || null);
-    const nextActive = "isActive" in body ? !(body.isActive === false || body.isActive === "false") : before.isActive !== false;
-    const nextType = "type" in body ? body.type : before.type;
-    if (nextCode !== String(before.cafe24Supplier || "") || nextShop !== (before.cafe24ShopNo || null) || nextActive !== (before.isActive !== false) || nextType !== before.type) {
-      assertNoCodeClash(db, { id: brand.id, cafe24Supplier: nextCode, cafe24ShopNo: nextShop, isActive: nextActive, type: nextType });
-    }
-    for (const key of [
-      "name",
-      "type",
-      "settlementType",
-      "commissionRate",
-      "hasReceivable",
-      "receivableTotal",
-      "consignmentDueDay",
-      "shippingPolicyType",
-      "shippingFlatFee",
-      "shippingThresholdAmount",
-      "shippingThresholdFee",
-      "shippingThresholdBase",
-      "settlementDateBasis",
-      "payAfterShipping",
-      "isActive",
-      "starred",
-      "businessName",
-      "businessNumber",
-      "representativeName",
-      "bankName",
-      "bankAccount",
-      "accountHolder",
-      "depositorName",
-      "cutoffNote",
-      "cutoffType",
-      "cutoffHour",
-      "requiredMemo",
-      "googleSheetUrl",
-      "cafe24Supplier",
-      "bankLabel",
-      "transferAccountId",
-      "withdrawMemo",
-      "partnerCode",
-      "businessUnit",
-      "priceBasis",
-      "claimKind",
-      "claimNote",
-      "shipContactPhone",
-      "shipContactEmail",
-      "shipSmsMode",
-      "shipMailMode",
-      "shipSmsTemplateId",
-      "shipMailTemplateId"
-    ]) {
-      if (key in body) brand[key] = body[key];
-    }
-    // 출고 알림: 모드 검사, '자동'을 켠 시각을 남겨 그 뒤 입금완료 건만 자동으로 보낸다.
-    for (const [modeKey, sinceKey] of [["shipSmsMode", "shipSmsAutoSince"], ["shipMailMode", "shipMailAutoSince"]]) {
-      if (!(modeKey in body)) continue;
-      if (!shipNotify.SHIP_MODES[brand[modeKey]]) brand[modeKey] = "off";
-      if (brand[modeKey] === "auto" && before[modeKey] !== "auto") brand[sinceKey] = now();
-      if (brand[modeKey] !== "auto") brand[sinceKey] = "";
-    }
-    // 택배 발주양식 설정(보내는 분 고정값)
-    if ("shipFormEnabled" in body) {
-      brand.shipForm = {
-        enabled: body.shipFormEnabled === true || body.shipFormEnabled === "true" || body.shipFormEnabled === "on",
-        senderName: String(body.shipFormSenderName || "").trim().slice(0, 60),
-        senderPhone: String(body.shipFormSenderPhone || "").trim().slice(0, 30),
-        senderAddress: String(body.shipFormSenderAddress || "").trim().slice(0, 200),
-        fileLabel: String(body.shipFormFileLabel || `${brand.name} 발주서`).trim().slice(0, 60)
-      };
-    }
-    for (const k of ["shipFormEnabled", "shipFormSenderName", "shipFormSenderPhone", "shipFormSenderAddress", "shipFormFileLabel"]) delete brand[k];
-    if ("shipContactPhone" in body) brand.shipContactPhone = String(body.shipContactPhone || "").replace(/[^\d-]/g, "").slice(0, 20);
-    if ("shipContactEmail" in body) brand.shipContactEmail = String(body.shipContactEmail || "").trim().slice(0, 120);
-    // 채권 종류: rehab(회생채권 — 계획표 채권자), separate(회생채권 아님·별도 변제), cash-only(계획표 현금변제만, 차감 없음), none(채권자 아님)
-    if ("claimKind" in body && !["", "rehab", "separate", "cash-only", "none"].includes(brand.claimKind)) brand.claimKind = "";
-    if ("claimNote" in body) brand.claimNote = String(body.claimNote || "").slice(0, 300);
-    if ("withdrawMemo" in body) brand.withdrawMemo = String(body.withdrawMemo || "").trim();
-    if ("businessUnit" in body && !BUSINESS_UNITS[brand.businessUnit]) brand.businessUnit = "";
-    applyTransferAccount(db, brand);
-    if ("autoCreateRequests" in body) {
-      brand.autoCreateRequests = body.autoCreateRequests === true || body.autoCreateRequests === "true";
-    }
-    if (brand.priceBasis !== "catalog") brand.priceBasis = "cafe24";
-    // 카페24 공급사 연결은 코드(S…)로만 한다(위에서 검사한 값) — docs/supplier-model.md
-    brand.cafe24Supplier = nextCode;
-    brand.cafe24ShopNo = nextShop;
-    if ("operatedBrands" in body) brand.operatedBrands = cleanOperatedBrands(body.operatedBrands);
-    brand.commissionRate = number(brand.commissionRate);
-    brand.receivableTotal = number(brand.receivableTotal);
-    brand.hasReceivable = brand.hasReceivable === true || brand.hasReceivable === "true";
-    if (!settlementTypes.has(brand.settlementType)) brand.settlementType = "prepay_fee";
-    if (!settlementDateBases.has(brand.settlementDateBasis)) {
-      brand.settlementDateBasis = brandSettlementDateBasis(brand);
-    }
-    brand.payAfterShipping = brand.payAfterShipping === true || brand.payAfterShipping === "true";
-    Object.assign(brand, normalizeShippingPolicy(brand, before));
-
-    // 계약 규칙 변경: ruleValidFrom 이 오면 덮어쓰지 않고 그 날짜의 버전을
-    // 새로 쌓는다. 같은 날짜가 이미 있으면 그 버전을 고쳐 쓴다(오타 정정).
-    // 그러고 나서 최상위 필드를 "오늘 유효한 버전"으로 되돌린다 — 미래로
-    // 예약한 변경이 지금 만드는 입금요청에 당겨 적용되면 안 되기 때문.
-    const ruleValidFrom = dateOnly(body.ruleValidFrom);
-    if (ruleValidFrom) {
-      if (!Array.isArray(brand.ruleHistory)) brand.ruleHistory = [];
-      const existing = brand.ruleHistory.find((item) => item.validFrom === ruleValidFrom);
-      if (existing) {
-        Object.assign(existing, pickBrandRuleFields(brand), { note: String(body.ruleNote ?? existing.note ?? "") });
-      } else {
-        brand.ruleHistory.push(buildBrandRule(brand, ruleValidFrom, body.ruleNote || ""));
-      }
-      brand.ruleHistory.sort((a, b) => String(a.validFrom).localeCompare(String(b.validFrom)));
-      syncBrandCurrentRules(brand);
-    } else if (Array.isArray(brand.ruleHistory) && brand.ruleHistory.length) {
-      // 시작일 없이 규칙을 고치면 "지금 유효한 버전"을 그 자리에서 수정한 것으로 본다.
-      const current = brandRuleAt(brand, now());
-      if (current) Object.assign(current, pickBrandRuleFields(brand));
-    }
-
-    brand.updatedAt = now();
-    addAudit(db, actor, "update", "brand", brand.id, `${brand.name} 브랜드 수정`, before, brand);
+    applyBrandEdit(db, actor, brand, body);
     await writeDb(db);
     sendJson(res, 200, { brand: hydrateBrand(db, brand) });
     return;
