@@ -935,7 +935,7 @@ function renderAppInner() {
     ["pipeline", "주문매칭"],
     ["requests", "입금요청"],
     ["trade", "거래"],
-    ["brands", "브랜드"],
+    ["brands", "공급사"],
     ["prices", "단가표"],
     ["productsync", "상품동기화"],
     ["settlement", "월 정산 생성"],
@@ -1925,22 +1925,207 @@ function renderRequestForm() {
   `;
 }
 
+// --- 공급사(= 카페24 공급사, 정산 단위) ↔ 카페24 공급사 목록 대조 (docs/supplier-model.md) ---------
+// 연결은 공급사코드로만. ERP 관리명이 주 이름이고 카페24 공급사명은 옆에 회색으로.
+function c24supState() {
+  if (!state.c24sup) state.c24sup = { loaded: false, loading: false, open: false, data: null };
+  return state.c24sup;
+}
+
+async function loadCafe24Suppliers() {
+  const c = c24supState();
+  if (c.loading) return;
+  c.loading = true;
+  try {
+    c.data = await api("/api/cafe24-suppliers");
+    c.error = "";
+  } catch (error) {
+    c.error = error.message;
+  } finally {
+    c.loaded = true;
+    c.loading = false;
+  }
+  if (state.tab === "brands") renderApp();
+}
+
+function c24supplierByCode(code) {
+  const list = c24supState().data?.suppliers || [];
+  return list.find((s) => s.code === String(code || "").toUpperCase()) || null;
+}
+
+const C24_STATUS_LABEL = { A: "거래중", P: "거래중지", N: "미거래" };
+function c24supplierLine(s) {
+  if (!s) return "";
+  const pay = s.paymentKind === "fee" ? `수수료형 ${s.commissionRate}%` : s.paymentKind === "buy" ? "매입형" : "-";
+  const cycle = c24supState().data?.cycleLabels?.[s.cycle] || s.cycle || "-";
+  const struct = { BS: "입점", SF: "사입업체", WS: "도매" }[s.structure] || s.structure || "-";
+  return `${s.name} · ${struct} · ${pay} · ${cycle}${s.use ? "" : " · 사용 안 함"}${s.status && s.status !== "A" ? ` · ${C24_STATUS_LABEL[s.status] || s.status}` : ""}`;
+}
+
+function renderSupplierCompare() {
+  const c = c24supState();
+  if (!c.loaded) {
+    if (!c.loading) setTimeout(loadCafe24Suppliers, 0);
+    return "";
+  }
+  const canEdit = can("brands", "edit");
+  const d = c.data || {};
+  const snap = d.snapshot;
+  const cmp = d.compare;
+  const brandName = (id) => state.brands.find((b) => b.id === id)?.name || id;
+  const unlinked = state.brands.filter((b) => b.isActive !== false && b.type !== "reference" && !b.cafe24Supplier);
+  const count = cmp ? cmp.links.length + cmp.deactivate.length + cmp.mismatches.length + (cmp.shared || []).filter((x) => !x.split).length : 0;
+  const head = `<div class="panel-head"><h2>카페24 공급사 대조 ${count ? `<span class="badge">${count}</span>` : ""}</h2>
+    <div class="toolbar">
+      ${canEdit ? `<label class="file-button"><input type="file" accept=".csv,.xlsx,.xls" data-c24sup-file hidden>카페24 공급사 목록 올리기</label>` : ""}
+      ${snap ? `<button class="ghost small" data-c24sup-toggle>${c.open ? "접기" : "펼치기"}</button>` : ""}
+    </div></div>`;
+  if (!snap) {
+    return `<div class="panel">${head}<div class="panel-body"><p class="muted">카페24 관리자 › 공급사관리에서 공급사 목록을 내려받아 올리면, 공급사코드로 ERP 공급사와 맞춰 보고 연결·거래중지·정산 조건 차이를 보여 줍니다.${c.error ? ` <span class="danger-text">${h(c.error)}</span>` : ""}</p></div></div>`;
+  }
+  const summary = `<p class="muted" style="margin:0">${h(snap.fileName || "공급사 목록")} · ${psFmtTime(snap.at)} ${h(snap.by || "")} · 카페24 ${money.format(snap.count)}개 중 관리 대상(사용·거래중) ${money.format(snap.managed)}개 · 조건 맞음 ${money.format(cmp.ok)}개</p>`;
+  if (!c.open) return `<div class="panel">${head}<div class="panel-body">${summary}</div></div>`;
+  const section = (title, hint, rows) => rows ? `<h3 style="margin:16px 0 4px">${title}</h3>${hint ? `<p class="muted" style="margin:0 0 6px">${hint}</p>` : ""}<div class="table-wrap"><table class="compact">${rows}</table></div>` : "";
+  const linkRows = cmp.links.length ? `<tbody>${cmp.links.map((l) => `<tr>
+      <td>${h(l.supplier.code)}</td><td>${h(c24supplierLine(l.supplier))}</td>
+      <td style="white-space:normal">${canEdit ? `<select style="max-width:220px" data-c24sup-link-pick="${h(l.supplier.code)}"><option value="">ERP 공급사 고르기</option>
+          ${l.suggestions.map((s, i) => `<option value="${h(s.brandId)}" ${i === 0 && s.score >= 6 ? "selected" : ""}>추천 · ${h(s.name)}</option>`).join("")}
+          ${unlinked.filter((b) => !l.suggestions.some((s) => s.brandId === b.id)).map((b) => `<option value="${h(b.id)}">${h(b.name)}</option>`).join("")}</select>
+        <button class="small" data-c24sup-link="${h(l.supplier.code)}">연결</button>
+        <button class="small ghost" data-c24sup-create="${h(l.supplier.code)}" title="카페24 값으로 수수료·정산 방식을 채운 초안을 만듭니다(계좌·사업자·배송비는 직접)">새 공급사로</button>
+        <button class="small ghost" data-c24sup-ignore="${h(l.supplier.code)}" title="우프 내부용 등 정산 대상이 아닌 공급사">대조에서 빼기</button>
+        ${(l.inactiveLinked || []).map((x) => `<button class="small" data-c24sup-on="${h(x.brandId)}" title="이 코드에 연결된 거래중지 공급사를 다시 거래중으로">${h(x.name)} 거래 재개</button>`).join("")}` : ""}</td></tr>`).join("")}</tbody>` : "";
+  const orphanRows = (cmp.orphans || []).length ? `<tbody>${cmp.orphans.map((o) => `<tr><td>${h(o.brandName)}</td>
+      <td class="muted">카페24 공급사코드가 없고, 올린 목록에서 비슷한 이름도 못 찾았습니다. 위 '연결 필요'에서 고르거나, 거래가 끝났으면 거래중지로 돌리세요.</td>
+      <td>${canEdit ? `<button class="small ghost" data-c24sup-off="${h(o.brandId)}">거래중지로</button> <button class="small ghost" data-edit-brand="${h(o.brandId)}">ERP 수정</button>` : ""}</td></tr>`).join("")}</tbody>` : "";
+  const offRows = cmp.deactivate.length ? `<tbody>${cmp.deactivate.map((x) => `<tr>
+      <td>${h(x.brandName)}</td><td>${h(x.reason)}</td>
+      <td>${canEdit ? `<button class="small" data-c24sup-off="${h(x.brandId)}">거래중지로</button>` : ""}</td></tr>`).join("")}</tbody>` : "";
+  const misRows = cmp.mismatches.length ? `<tbody>${cmp.mismatches.map((m) => {
+    const b = state.brands.find((x) => x.id === m.brandId) || {};
+    return `<tr><td>${h(m.brandName)}<div class="muted">${h(m.supplier.code)} · ${h(m.supplier.name)}</div></td>
+      <td>${m.issues.map((i) => `<div>${h(i.text)}${i.field === "rate" ? ` <span class="muted">→ 카페24를 ${h(i.erp)}%로 고치세요(ERP 기준)</span>` : ""}</div>`).join("")}</td>
+      <td>${canEdit && m.issues.some((i) => i.field === "cycle" && /출고 후 입금/.test(i.text)) ? `<button class="small" data-c24sup-ship="${h(m.brandId)}" data-on="${b.payAfterShipping ? "false" : "true"}">ERP 출고 후 입금 ${b.payAfterShipping ? "끄기" : "켜기"}</button>` : ""}
+        <button class="small ghost" data-edit-brand="${h(m.brandId)}">ERP 수정</button></td></tr>`;
+  }).join("")}</tbody>` : "";
+  const sharedRows = (cmp.shared || []).filter((x) => !x.split).length ? `<tbody>${cmp.shared.filter((x) => !x.split).map((x) => `<tr><td>${h(x.code)}</td>
+      <td>${x.units.map((u) => h(`${u.name}${u.shopNo ? ` (쇼핑몰 ${u.shopNo})` : ""}`)).join(" / ")}</td>
+      <td class="muted">B2B 단위의 수정 화면에서 '카페24 쇼핑몰 번호'(B2B몰)를 지정하세요. 지정 전에는 자동 입금요청이 한쪽으로만 모입니다.</td></tr>`).join("")}</tbody>` : "";
+  const ignored = (d.ignored || []).map((code) => c24supplierByCode(code)).filter(Boolean);
+  return `<div class="panel">${head}<div class="panel-body">${summary}
+    ${section("연결 필요", "카페24에서 사용·거래중인데 ERP 공급사와 연결되지 않았습니다. 같은 거래처면 연결하고, 처음이면 새 공급사로 만드세요.", linkRows)}
+    ${section("거래중지로 돌릴 것", "ERP는 거래 중인데 카페24에서는 사용 안 함·거래중지이거나 목록에 없습니다. 거래중지로 돌리면 목록·공유 링크·월 정산·자동 입금요청에서 빠지고 '거래중지' 탭에서 따로 봅니다.", offRows)}
+    ${section("정산 조건 다름", "수수료는 ERP가 기준입니다(카페24를 고치세요). 정산주기·유형은 보통 카페24 기준으로 ERP를 맞추고, 카페24가 틀린 곳은 카페24에서 고치면 다음에 목록을 올릴 때 사라집니다.", misRows)}
+    ${section("한 코드에 정산 단위가 둘", "", sharedRows)}
+    ${section("ERP에만 있고 카페24 코드가 없음", "", orphanRows)}
+    ${ignored.length ? `<p class="muted" style="margin-top:12px">대조에서 뺀 공급사: ${ignored.map((s) => `${h(s.name)}(${h(s.code)})${canEdit ? ` <button class="ghost small" data-c24sup-unignore="${h(s.code)}">되돌리기</button>` : ""}`).join(" · ")}</p>` : ""}
+  </div></div>`;
+}
+
+// 공급사 수정 화면: 카페24 공급사 정보 + 이 공급사의 카페24 상품(가격 점검 결과) + 혜택 ↔ 프로모션 규칙
+function renderSupplierCafe24Box(b) {
+  if (!b?.id) return "";
+  const s = c24supplierByCode(b.cafe24Supplier);
+  const cmp = c24supState().data?.compare;
+  const issues = (cmp?.mismatches || []).filter((m) => m.brandId === b.id).flatMap((m) => m.issues);
+  const audit = psState()?.priceAudit?.result;
+  const group = audit && b.cafe24Supplier ? audit.groups.find((g) => g.supplierCode === String(b.cafe24Supplier).toUpperCase()) : null;
+  const today = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+  const activeRules = (state.promotionRules || []).filter((r) => r.brandId === b.id && r.isActive !== false
+    && (!r.validFrom || r.validFrom <= today) && (!r.validTo || r.validTo >= today));
+  const lines = [];
+  if (!b.cafe24Supplier) lines.push(`<div class="danger-text">카페24 공급사코드가 없습니다 — 자동 입금요청·가격 점검·상품동기화가 이 공급사를 찾지 못합니다.</div>`);
+  else if (!s && c24supState().data?.snapshot) lines.push(`<div class="danger-text">올린 카페24 공급사 목록에 ${h(b.cafe24Supplier)}가 없습니다.</div>`);
+  if (s) lines.push(`<div>카페24: ${h(c24supplierLine(s))}</div>`);
+  for (const i of issues) lines.push(`<div class="danger-text">· ${h(i.text)}</div>`);
+  if (group) {
+    const flagged = group.rows.filter((r) => r.flags.length).length;
+    lines.push(`<div>카페24 상품(진열·판매) ${money.format(group.total)}개 · 가격 기준 확인 ${money.format(flagged)}개 · 혜택 적용 ${money.format(group.benefit)}개 <span class="muted">(${psFmtTime(audit.at)} 가격 점검)</span></div>`);
+    if (group.benefit && !activeRules.length) {
+      lines.push(`<div class="danger-text">· 혜택(우리 할인)이 걸린 상품 ${money.format(group.benefit)}개가 있는데, 오늘 유효한 프로모션 규칙이 없습니다 — 할인 부담(수수료 조정)이 있으면 아래 프로모션 규칙에 넣으세요. <span class="muted">(혜택 이름·기간은 카페24 혜택 권한이 없어 확인 불가)</span></div>`);
+    }
+  } else if (b.cafe24Supplier) {
+    lines.push(`<div class="muted">상품동기화 › 가격 점검을 한 번 돌리면 이 공급사의 카페24 상품 요약이 여기 보입니다.</div>`);
+  }
+  if (activeRules.length) lines.push(`<div class="muted">오늘 유효한 프로모션 규칙 ${activeRules.length}개: ${activeRules.map((r) => h(r.name)).join(", ")}</div>`);
+  return `<div class="notice" style="margin:0 0 12px">${lines.join("")}</div>`;
+}
+
+function bindSupplierCompare() {
+  const c = c24supState();
+  const act = async (body, done) => {
+    try {
+      const data = await api("/api/cafe24-suppliers/action", { method: "POST", body });
+      c.data = data;
+      if (done) showToast(done);
+      await refreshAndRender();
+    } catch (error) { showToast(error.message, "error"); }
+  };
+  app.querySelector("[data-c24sup-toggle]")?.addEventListener("click", () => { c.open = !c.open; renderApp(); });
+  app.querySelector("[data-c24sup-file]")?.addEventListener("change", async (event) => {
+    const file = event.currentTarget.files?.[0];
+    if (!file) return;
+    try {
+      const fileBase64 = await readFileAsBase64(file);
+      const data = await api("/api/cafe24-suppliers/import", { method: "POST", body: { fileName: file.name, fileBase64 } });
+      c.data = data;
+      c.open = true;
+      showToast(`카페24 공급사 ${data.snapshot?.count || 0}개를 읽었습니다.${data.droppedBizNo ? ` (사업자번호가 망가진 ${data.droppedBizNo}개는 버림)` : ""}`);
+      renderApp();
+    } catch (error) { showToast(error.message, "error"); }
+  });
+  app.querySelectorAll("[data-c24sup-link]").forEach((btn) => btn.addEventListener("click", () => {
+    const code = btn.dataset.c24supLink;
+    const brandId = app.querySelector(`[data-c24sup-link-pick="${code}"]`)?.value;
+    if (!brandId) { showToast("연결할 ERP 공급사를 고르세요.", "error"); return; }
+    act({ action: "link", code, brandId }, "연결했습니다.");
+  }));
+  app.querySelectorAll("[data-c24sup-create]").forEach((btn) => btn.addEventListener("click", () => {
+    const s = c24supplierByCode(btn.dataset.c24supCreate);
+    if (!confirm(`카페24 공급사 '${s?.name}'(${s?.code})로 ERP 공급사 초안을 만듭니다.\n수수료·정산 방식은 카페24 값으로 채우고, 계좌·사업자·배송비는 비워 둡니다. 만든 뒤 꼭 확인하세요.`)) return;
+    api("/api/cafe24-suppliers/action", { method: "POST", body: { action: "create", code: btn.dataset.c24supCreate } })
+      .then(async (data) => {
+        c.data = data;
+        await refreshAndRender();
+        const made = state.brands.find((b) => b.id === data.createdBrandId);
+        if (made) { state.editingBrand = made; renderApp(); }
+        showToast("공급사 초안을 만들었습니다. 관리명(국문)·계좌·배송비를 채워 주세요.");
+      })
+      .catch((error) => showToast(error.message, "error"));
+  }));
+  app.querySelectorAll("[data-c24sup-ignore]").forEach((btn) => btn.addEventListener("click", () => act({ action: "ignore", code: btn.dataset.c24supIgnore })));
+  app.querySelectorAll("[data-c24sup-unignore]").forEach((btn) => btn.addEventListener("click", () => act({ action: "unignore", code: btn.dataset.c24supUnignore })));
+  app.querySelectorAll("[data-c24sup-on]").forEach((btn) => btn.addEventListener("click", () => act({ action: "activate", brandId: btn.dataset.c24supOn }, "거래중으로 되돌렸습니다.")));
+  app.querySelectorAll("[data-c24sup-off]").forEach((btn) => btn.addEventListener("click", () => {
+    const b = state.brands.find((x) => x.id === btn.dataset.c24supOff);
+    if (!confirm(`'${b?.name}'를 거래중지(비활성)로 돌립니다.\n목록·공유 링크·월 정산 대상·자동 입금요청에서 빠지고 '거래중지' 탭에서 볼 수 있습니다. 지난 입금요청·정산 기록은 그대로입니다.`)) return;
+    act({ action: "deactivate", brandId: btn.dataset.c24supOff }, "거래중지로 돌렸습니다.");
+  }));
+  app.querySelectorAll("[data-c24sup-ship]").forEach((btn) => btn.addEventListener("click", () => {
+    const on = btn.dataset.on === "true";
+    const b = state.brands.find((x) => x.id === btn.dataset.c24supShip);
+    if (!confirm(`'${b?.name}' 출고 후 입금을 ${on ? "켭니다" : "끕니다"}.\n${on ? "이제부터 만드는 입금요청은 '입금대기'로 들어가고 송장(출고)이 확인되면 입금 차례가 됩니다. 이미 만든 입금요청은 그대로입니다." : "이제부터 만드는 입금요청은 바로 입금 차례가 됩니다."}`)) return;
+    act({ action: "payAfterShipping", brandId: btn.dataset.c24supShip, value: on }, "바꿨습니다.");
+  }));
+}
+
 function renderBrands() {
   const rules = filteredPromotionRules();
   const brandRows = filteredBrands();
   return `
-    ${pageHead("브랜드", "시트별 업체 정보를 관리하고 공유 링크와 Google Sheets 아카이브 링크를 지정합니다.", `${state.admin?.role === "owner" ? `<button data-brand-info-upload>브랜드 설문 응답 올리기</button><input type="file" accept=".xlsx,.xls" data-brand-info-file hidden>` : ""}<button class="primary" data-new-brand>새 브랜드</button>`)}
+    ${pageHead("공급사", "카페24 공급사(= 정산 단위, 거래처 하나)별 정산 조건·계좌·공유 링크를 관리합니다. 한 공급사가 여러 브랜드를 운영할 수 있습니다.", `${state.admin?.role === "owner" ? `<button data-brand-info-upload>브랜드 설문 응답 올리기</button><input type="file" accept=".xlsx,.xls" data-brand-info-file hidden>` : ""}<button class="primary" data-new-brand>새 공급사</button>`)}
+    ${renderSupplierCompare()}
     <section class="layout brands-layout">
       <div class="panel">
-        <div class="panel-head"><h2>브랜드 목록</h2><span class="muted">${money.format(brandRows.length)}개</span></div>
+        <div class="panel-head"><h2>공급사 목록</h2><span class="muted">${money.format(brandRows.length)}개</span></div>
         <div class="panel-body" style="padding-bottom:0">
-          <input data-brand-filter-q placeholder="브랜드명, 사업자명 검색" value="${h(state.brandFilterQ)}">
-          <div class="npb-subnav" style="margin:8px 0 0">${[["all", "전체"], ["active", "최근 6개월 거래"], ["dormant", `장기 미거래 ${(state.brandActivity?.dormant || []).length || ""}`]].map(([k, l]) => `<button class="npb-subtab ${(state.brandDormantFilter || "all") === k ? "active" : ""}" data-brand-dormant="${k}">${l}</button>`).join("")}</div>
+          <input data-brand-filter-q placeholder="공급사명, 운영 브랜드, 카페24 코드·공급사명, 사업자명 검색" value="${h(state.brandFilterQ)}">
+          <div class="npb-subnav" style="margin:8px 0 0">${[["all", "거래중"], ["active", "최근 6개월 거래"], ["dormant", `장기 미거래 ${(state.brandActivity?.dormant || []).length || ""}`], ["stopped", `거래중지 ${state.brands.filter((b) => b.isActive === false && b.type !== "reference").length || ""}`], ["reference", "참고시트"]].map(([k, l]) => `<button class="npb-subtab ${(state.brandDormantFilter || "all") === k ? "active" : ""}" data-brand-dormant="${k}">${l}</button>`).join("")}</div>
         </div>
         <div class="table-wrap">
           <table class="compact brands-table" data-unit="원">
-            <thead><tr><th>브랜드</th><th>정산유형</th><th data-nounit="1">요청</th><th>금액/채권잔액</th><th>외상잔액</th><th>사업자</th><th>프로모션</th><th>공유</th><th>작업</th></tr></thead>
-            <tbody>${brandRows.map(renderBrandRow).join("") || `<tr><td colspan="9" class="empty">표시할 브랜드가 없습니다.</td></tr>`}</tbody>
+            <thead><tr><th>공급사 · 카페24</th><th>정산유형</th><th data-nounit="1">요청</th><th>금액/채권잔액</th><th>외상잔액</th><th>사업자</th><th>프로모션</th><th>공유</th><th>작업</th></tr></thead>
+            <tbody>${brandRows.map(renderBrandRow).join("") || `<tr><td colspan="9" class="empty">표시할 공급사가 없습니다.</td></tr>`}</tbody>
           </table>
         </div>
         <div class="panel-body">
@@ -1966,7 +2151,7 @@ function renderBrands() {
         </div>
       </div>
       <div class="panel">
-        <div class="panel-head"><h2>${state.editingBrand ? "브랜드 수정" : "브랜드 입력"}</h2></div>
+        <div class="panel-head"><h2>${state.editingBrand ? "공급사 수정" : "공급사 입력"}</h2></div>
         <div class="panel-body">
           ${renderBrandForm()}
           <hr style="border:none;border-top:1px solid var(--line);margin:20px 0">
@@ -2267,6 +2452,7 @@ function renderPricesTable(priceTabs = "") {
               Excel 선택
             </label>
             <button type="button" data-upload-price-template ${selectedBrand ? "" : "disabled"}>엑셀 업로드 반영</button>
+            ${can("prices", "edit") ? `<button type="button" data-fill-sale-price title="현재 판매가가 0원으로 저장된 줄(예전 빈칸 저장 버그)을 원판매가−할인금액으로 채웁니다. 0원 줄은 정산 단가표 매칭에서 빠집니다.">판매가 0원 줄 채우기</button>` : ""}
           </div>
         </div>
         <div class="panel-body" style="padding-bottom:0">
@@ -2408,10 +2594,16 @@ function filteredBrands() {
   const dormant = new Set(state.brandActivity?.dormant || []);
   const mode = state.brandDormantFilter || "all";
   return state.brands.filter((brand) => {
+    const stopped = brand.isActive === false && brand.type !== "reference";
+    // 거래중지(비활성)·참고시트는 각자 탭에서만 보인다.
+    if (mode === "stopped") { if (!stopped) return false; }
+    else if (mode === "reference") { if (brand.type !== "reference") return false; }
+    else if (stopped || brand.type === "reference") return false;
     if (mode === "dormant" && !dormant.has(brand.id)) return false;
-    if (mode === "active" && (dormant.has(brand.id) || brand.type === "reference")) return false;
+    if (mode === "active" && dormant.has(brand.id)) return false;
     if (!q) return true;
-    return normalizeSearchText(`${brand.name || ""} ${brand.businessName || ""} ${brand.rawSheetName || ""}`).includes(q);
+    const c24 = c24supplierByCode(brand.cafe24Supplier);
+    return normalizeSearchText(`${brand.name || ""} ${brand.businessName || ""} ${brand.rawSheetName || ""} ${(brand.operatedBrands || []).map((x) => x.name).join(" ")} ${brand.cafe24Supplier || ""} ${c24?.name || ""}`).includes(q);
   });
 }
 
@@ -2568,11 +2760,19 @@ function renderBulkUnmatchedItems(items) {
   `;
 }
 
+// 목록 줄: 운영 브랜드 + 카페24 공급사코드·공급사명(다르면 회색)
+function brandCafe24Tag(brand) {
+  const ops = (brand.operatedBrands || []).map((x) => x.name).filter((n) => n && n !== brand.name);
+  const s = c24supplierByCode(brand.cafe24Supplier);
+  const code = brand.cafe24Supplier ? `${h(brand.cafe24Supplier)}${s && s.name !== brand.name ? ` · ${h(s.name)}` : ""}${brand.cafe24ShopNo ? ` · 쇼핑몰 ${h(brand.cafe24ShopNo)}` : ""}` : `<span class="danger-text">카페24 코드 없음</span>`;
+  return `<div class="muted" style="font-size:12px">${ops.length ? `브랜드 ${h(ops.join(", "))} · ` : ""}${brand.type === "reference" ? "" : code}</div>`;
+}
+
 function renderBrandRow(brand) {
   const share = `${location.origin}/share/${brand.shareToken}`;
   return `
     <tr class="hub-go" data-row-edit="[data-edit-brand]">
-      <td>${codeTag(brand)}${brand.starred ? "★ " : ""}${h(brand.name)}${(state.brandActivity?.dormant || []).includes(brand.id) && brand.type !== "reference" ? ` <span class="badge muted" title="마지막 입금요청 ${h(state.brandActivity?.lastRequest?.[brand.id] || "없음")}">장기 미거래</span>` : ""}</td>
+      <td>${codeTag(brand)}${brand.starred ? "★ " : ""}${h(brand.name)}${brandCafe24Tag(brand)}${(state.brandActivity?.dormant || []).includes(brand.id) && brand.type !== "reference" ? ` <span class="badge muted" title="마지막 입금요청 ${h(state.brandActivity?.lastRequest?.[brand.id] || "없음")}">장기 미거래</span>` : ""}</td>
       <td><span class="badge">${brand.type === "reference" ? "참고시트" : settlementLabel(brand.settlementType)}</span></td>
       <td class="num">${money.format(brand.requestCount || 0)}건</td>
       <td class="num">${brand.hasReceivable ? money.format(brand.receivableRemaining || 0) : money.format(brand.totalAmount || 0)}</td>
@@ -2669,12 +2869,13 @@ function renderBrandForm() {
   const ent = brandEntity(b);
   return `
     ${b.id ? `<p class="muted" style="margin:0 0 8px">사업자(거래처): ${ent ? `<button class="ghost small" data-brand-entity="${h(ent.id)}">${h(ent.name)} 열기</button>` : "아직 이어진 거래처 없음 — 거래 > 거래처에서 이 브랜드를 이을 수 있습니다"}</p>` : ""}
+    ${renderSupplierCafe24Box(b)}
     ${renderBrandProfile(b)}
     <form class="form-grid" data-brand-form>
-      <div class="field"><label>브랜드명</label><input name="name" value="${h(b.name)}" required></div>
+      <div class="field"><label>공급사 관리명 <span class="muted" style="font-weight:400">(직원이 부르는 이름 — 입금요청·정산서·공유 페이지에 쓰임)</span></label><input name="name" value="${h(b.name)}" required></div>
       <div class="field two">
-        <div><label>구분</label><select name="type"><option value="brand" ${(b.type || "brand") === "brand" ? "selected" : ""}>브랜드</option><option value="reference" ${b.type === "reference" ? "selected" : ""}>참고시트</option></select></div>
-        <div><label>사용</label><select name="isActive"><option value="true" ${b.isActive !== false ? "selected" : ""}>Y</option><option value="false" ${b.isActive === false ? "selected" : ""}>N</option></select></div>
+        <div><label>구분</label><select name="type"><option value="brand" ${(b.type || "brand") === "brand" ? "selected" : ""}>공급사</option><option value="reference" ${b.type === "reference" ? "selected" : ""}>참고시트</option></select></div>
+        <div><label>거래 상태</label><select name="isActive"><option value="true" ${b.isActive !== false ? "selected" : ""}>거래중</option><option value="false" ${b.isActive === false ? "selected" : ""}>거래중지(숨김)</option></select></div>
       </div>
       <div class="field">
         <label>정산유형</label>
@@ -2796,8 +2997,12 @@ function renderBrandForm() {
       </div>
       <div class="field"><label>계좌예금주명</label><input name="depositorName" value="${h(b.depositorName)}"></div>
       <div class="field two">
-        <div><label>카페24 공급사명/코드 <span class="muted" style="font-weight:400">(정산 매칭용)</span></label><input name="cafe24Supplier" value="${h(b.cafe24Supplier || "")}" placeholder="예: KOGONGCAT 또는 S000000W"></div>
+        <div><label>카페24 공급사코드 <span class="muted" style="font-weight:400">(연결 키 — 코드로만)</span></label><input name="cafe24Supplier" value="${h(b.cafe24Supplier || "")}" placeholder="예: S00000TM"></div>
         <div><label>은행 거래처 라벨 <span class="muted" style="font-weight:400">(비우면 브랜드명)</span></label><input name="bankLabel" value="${h(b.bankLabel || "")}" placeholder="예: 고공캣"></div>
+      </div>
+      <div class="field two">
+        <div><label>운영 브랜드 <span class="muted" style="font-weight:400">(이 공급사가 운영하는 브랜드, 쉼표로)</span></label><input name="operatedBrands" value="${h((b.operatedBrands || []).map((x) => x.name).join(", "))}" placeholder="예: 시카로, 논스톱"></div>
+        <div><label>카페24 쇼핑몰 번호 <span class="muted" style="font-weight:400">(같은 코드를 B2B몰 등으로 따로 정산할 때만)</span></label><input name="cafe24ShopNo" inputmode="numeric" value="${h(b.cafe24ShopNo || "")}" placeholder="비우면 기본몰 등 나머지 전부"></div>
       </div>
       <div class="field">
         <label>정산 금액 기준 <span class="muted" style="font-weight:400">(정가 기준 브랜드는 단가표에 정가 등록 필요 — 예: 고공캣)</span></label>
@@ -3364,7 +3569,7 @@ function renderPermissionGrid(admin) {
     group("대시보드", row("대시보드", "dashboard")),
     group("결제/구매", row("주문매칭 — 카페24 주문 수집·입금요청 생성", "pipeline") + row("주문매칭 — 은행 입금 대조(클로브)·입금확인", "reconcile", "통장 내역이 보이므로 경영관리 담당만") + row("입금요청", "requests")),
     group("거래", row("청구(지급요청)", "payments") + row("판매 주문·가격", "sales") + row("명세서·발주서 · 품목 · 납품지 관리 · 거래처 관리", "procurement", "이 네 메뉴와 경영관리 › 계좌관리가 이 권한 하나를 같이 씁니다") + row("생산·재고", "stock")),
-    group("자사몰관리", row("브랜드", "brands") + row("단가표", "prices") + row("상품동기화", "productsync")),
+    group("자사몰관리", row("공급사", "brands") + row("단가표", "prices") + row("상품동기화", "productsync")),
     group("정산", row("월 정산 생성 · 월 정산 현황 · 월 마감", "settlement") + row("npb정산", "npb")),
     group("경영관리", row("KPI·손익", "kpi") + row("자금 (생산비 포함)", "cash") + info("계좌관리", "거래 › 거래처 관리 권한을 따릅니다")),
     group("관리/설정", row("관리자", "admins") + row("이력", "audits") + row("아카이브", "archive") + info("확인 필요 · 메신저 공유 · 알림 설정 · 노션 기록", "대표만 볼 수 있습니다"))
@@ -5208,6 +5413,20 @@ function bindPrices() {
     }
     location.href = `/api/price-entries/template?brandId=${encodeURIComponent(state.priceFilters.brandId)}`;
   });
+  app.querySelector("[data-fill-sale-price]")?.addEventListener("click", async () => {
+    const brandId = state.priceFilters.brandId || "";
+    try {
+      const preview = await api("/api/price-entries/fill-sale", { method: "POST", body: { brandId, dryRun: true } });
+      if (!preview.count) { showToast("현재 판매가가 0원인 줄이 없습니다."); return; }
+      const list = Object.entries(preview.byBrand).map(([name, n]) => `· ${name} ${n}줄`).join("\n");
+      const sample = (preview.sample || []).map((x) => `  ${x.itemName}: 원판매가 ${money.format(x.originalPrice)}${x.discountPrice ? ` − 할인 ${money.format(x.discountPrice)}` : ""} → ${money.format(x.fill)}원`).join("\n");
+      const warn = preview.bigDiscount ? `\n⚠ 할인금액이 원판매가의 절반 이상인 줄 ${preview.bigDiscount}개 — 할인'가'를 할인금액 칸에 적었던 줄일 수 있으니 먼저 확인하세요.` : "";
+      if (!confirm(`현재 판매가가 0원인 단가표 줄 ${preview.count}개를 원판매가(할인금액이 있으면 원판매가−할인금액)로 채웁니다.\n${list}\n\n예시:\n${sample}${warn}\n\n단가표 기준 정산 브랜드는 이 품목들이 입금요청·정산에서 단가표 가격으로 계산되기 시작합니다.`)) return;
+      const done = await api("/api/price-entries/fill-sale", { method: "POST", body: { brandId, dryRun: false } });
+      showToast(`${done.count}개 줄을 채웠습니다.`);
+      await refreshAndRender();
+    } catch (error) { showToast(error.message, "error"); }
+  });
   app.querySelector("[data-upload-price-template]")?.addEventListener("click", async () => {
     const fileInput = app.querySelector("[data-price-import-file]");
     const file = fileInput?.files?.[0];
@@ -5285,6 +5504,11 @@ function bindBrands() {
   bindSearchInput("[data-brand-filter-q]", (value) => {
     state.brandFilterQ = value;
   });
+  bindSupplierCompare();
+  // 공급사 수정 화면의 카페24 상품 요약에 쓰는 마지막 가격 점검 결과(상품동기화 권한이 있을 때만)
+  if (can("productsync", "view") && state.productSync && !state.productSync.priceAudit?.loaded && !state.productSync.priceAudit?.loading) {
+    loadPriceAudit().then(() => { if (state.tab === "brands") renderApp(); });
+  }
   if (!state.brandActivity && !state.brandActivityLoading) {
     state.brandActivityLoading = true;
     api("/api/brands/activity").then((r) => { state.brandActivity = r; }).catch(() => { state.brandActivity = { dormant: [], lastRequest: {} }; })
@@ -7800,7 +8024,9 @@ function renderSettlement() {
   // Operators cannot reach clobe, so they always settle from an uploaded file.
   if (!canUseClobe()) s.useClobe = false;
   const ym = `${s.year}-${String(s.month).padStart(2, "0")}`;
-  const brands = [...state.brands].sort((a, b) => a.name.localeCompare(b.name, "ko"));
+  // 거래중지(비활성)·참고시트는 월 정산 대상에서 뺀다(이미 고른 공급사는 남겨 둔다).
+  const brands = state.brands.filter((b) => (b.isActive !== false && b.type !== "reference") || b.id === s.brandId)
+    .sort((a, b) => a.name.localeCompare(b.name, "ko"));
   // 스캔을 돌렸으면 목록에서 바로 "이 달에 내역이 있는 업체"를 알 수 있게 한다.
   const scanByBrand = new Map(((s.scan && s.scan.targets) || []).map((t) => [t.brandId, t]));
   const scanSuffix = (brandId) => {
@@ -9116,8 +9342,8 @@ function renderPipelineCollect(collect) {
           미결제 제외 ${collect.skipped?.unpaid || 0} · 취소만 ${collect.skipped?.cancelled || 0}</span>
       </div>
       ${(collect.unmappedSuppliers || []).length
-        ? notice("warn", `브랜드가 지정되지 않은 공급사 ${collect.unmappedSuppliers.length}곳 — 이번 수집에서 빠졌습니다`,
-            `${collect.unmappedSuppliers.slice(0, 5).map((s) => `${h(s.supplierName)}(${h(s.supplierId)}) ${s.orderCount}건`).join(", ")}<br>브랜드 화면에서 카페24 공급사코드를 지정하면 다음 수집부터 포함됩니다.`)
+        ? notice("warn", `ERP 공급사와 연결되지 않은 카페24 공급사 ${collect.unmappedSuppliers.length}곳 — 이번 수집에서 빠졌습니다`,
+            `${collect.unmappedSuppliers.slice(0, 5).map((s) => `${h(s.supplierName)}(${h(s.supplierId)}) ${s.orderCount}건${s.stopped ? " · 거래중지로 돌린 공급사" : ""}`).join(", ")}<br>자사몰관리 › 공급사에서 카페24 공급사코드를 연결하거나 거래를 재개하면 다음 수집부터 포함됩니다.`)
         : ""}
       ${auto}
       ${helpNote("행별 <b>입금요청 입력</b>은 그 건의 계산된 초안을 입금요청 창에 채워 보여줍니다. 수동 확인이 필요한 건(룰루키친 등)은 이 버튼으로 열어 필요한 값만 고쳐서 바로 등록하세요.")}
@@ -12135,7 +12361,9 @@ const PS_ISSUE_LABELS = {
   source_unreadable: ["본사 읽기 실패", "ps-gray"],
   filter_empty: ["옵션 필터 확인", "ps-yellow"],
   option_text: ["옵션명", "ps-blue"],
-  source_promo: ["본사 할인", "ps-blue"]
+  source_promo: ["본사 할인", "ps-blue"],
+  retail: ["소비자가", "ps-blue"],
+  base_above: ["기준 판매가 확인", "ps-yellow"]
 };
 const PS_NOTICE_LABELS = { name_changed: "상품명 변경", image_changed: "대표이미지 변경", options_changed: "옵션 구성 변경" };
 const PS_HISTORY_LABELS = {
@@ -12283,11 +12511,192 @@ function renderProductSync() {
       <button data-ps-reload>다시 불러오기</button></div></section>`;
   }
   const screen = ps.screen || "issues";
+  if (ps.priceAuditOpen) return `${head}${renderPsBrandTabs()}${renderPsConnection()}${renderPriceAudit()}`;
   const body = screen === "candidates" ? renderPsCandidates()
     : screen === "links" ? renderPsLinks()
       : screen === "settings" ? renderPsSettings()
         : renderPsIssues();
   return `${head}${renderPsBrandTabs()}${renderPsConnection()}${body}`;
+}
+
+// --- 가격 점검 (docs/price-model.md) ------------------------------------------
+// 진열·판매 중인 우프 상품 전부를 브랜드 규칙과 맞춰 본다. 소비자가 = 정가, 공급가 = 단가표 / 판매가×(1−수수료율).
+// 판매가는 여기서 바꾸지 않는다(상품동기화가 기준 판매가로 맞춘다).
+const PA_RULE_TEXT = {
+  commission: (r) => `수수료 ${r.rate}% → 공급가 = 판매가×${100 - r.rate}%`,
+  catalog: () => "단가표 기준(상품 매칭)",
+  member: () => "회원가 = 공급가(상품동기화)",
+  manual: () => "공급가형 — 상품마다 공급가 직접",
+  open: () => "공급가가 입금액에 영향 없음(수수료 0%)",
+  none: () => "pay 브랜드 없음"
+};
+
+function paState() {
+  const ps = psState();
+  if (!ps.priceAudit) ps.priceAudit = { loaded: false, loading: false, open: {}, selected: {}, onlyFixable: false };
+  return ps.priceAudit;
+}
+
+async function loadPriceAudit() {
+  const pa = paState();
+  if (pa.loading) return;
+  pa.loading = true;
+  try {
+    const data = await api("/api/product-sync/price-audit");
+    pa.job = data.job;
+    pa.result = data.result;
+    pa.error = "";
+  } catch (error) {
+    pa.error = error.message;
+  } finally {
+    pa.loaded = true;
+    pa.loading = false;
+  }
+  if (psState().priceAuditOpen) renderApp();
+  if (pa.job?.status === "running") {
+    clearTimeout(pa.timer);
+    pa.timer = setTimeout(() => { if (psState().priceAuditOpen) loadPriceAudit(); }, 2000);
+  }
+}
+
+function paSelectedItems() {
+  const pa = paState();
+  const rows = new Map();
+  for (const g of pa.result?.groups || []) for (const r of g.rows) rows.set(r.productNo, r);
+  return Object.keys(pa.selected).filter((no) => pa.selected[no]).map((no) => rows.get(Number(no)))
+    .filter((r) => r && Object.keys(r.fix || {}).length)
+    .map((r) => ({ productNo: r.productNo, fix: r.fix, name: r.name }));
+}
+
+function renderPriceAudit() {
+  const pa = paState();
+  if (!pa.loaded) {
+    if (!pa.loading) setTimeout(loadPriceAudit, 0);
+    return `<section class="panel"><div class="panel-body"><p class="muted">불러오는 중…</p></div></section>`;
+  }
+  const canApply = can("productsync", "apply");
+  const res = pa.result;
+  const job = pa.job;
+  const running = job?.status === "running";
+  const selected = paSelectedItems();
+  const jobLines = job?.kind === "apply" && job.status === "done" && (job.result?.skipped?.length || job.result?.failed?.length)
+    ? `<ul class="ps-plain">${[
+      ...(job.result.failed || []).map((x) => `<li class="danger-text">우프 ${h(x.productNo)}: ${h(x.error)}</li>`),
+      ...(job.result.skipped || []).slice(0, 20).map((x) => `<li class="muted">우프 ${h(x.productNo)}: ${h(x.reason)}</li>`)].join("")}</ul>`
+    : "";
+  const head = `<section class="panel">
+    <div class="panel-head"><h2>가격 점검</h2>
+      <div class="toolbar">${canApply ? `<button class="primary" data-pa-run ${running ? "disabled" : ""}>${running ? "진행 중…" : "점검 실행"}</button>` : ""}</div></div>
+    <div class="panel-body">
+      <p class="muted">카페24 기본몰에서 진열·판매 중인 상품을 브랜드 정산 규칙과 맞춰 봅니다.
+        <b>소비자가 = 정가</b>, <b>판매가 = 상시판매가</b>(상품동기화의 기준 판매가), <b>혜택 = 우리 기간할인</b>,
+        <b>공급가 = 단가표 공급가 또는 판매가×(1−계약 수수료율)</b>. 판매가는 여기서 바꾸지 않습니다.</p>
+      ${job ? `<p class="${job.status === "failed" ? "danger-text" : "muted"}">${job.kind === "apply" ? "반영" : "점검"}: ${h(job.message || "")}${job.progress ? ` (${job.progress.done}/${job.progress.total})` : ""}</p>` : ""}
+      ${jobLines}
+      ${pa.error ? `<p class="danger-text">${h(pa.error)}</p>` : ""}
+      ${!res ? `<p class="muted">아직 점검 결과가 없습니다. <b>점검 실행</b>을 누르면 1~2분 걸립니다(카페24 읽기만).</p>`
+        : `<p><b>${money.format(res.total)}</b>개 점검 · 확인 필요 <b>${money.format(res.flagged)}</b>개 · 혜택 적용 ${money.format(res.benefit)}개
+          <span class="muted">· ${psFmtTime(res.at)} ${h(res.by || "")}</span></p>`}
+    </div></section>`;
+  if (!res) return head;
+  const groups = res.groups.filter((g) => !pa.onlyFixable || g.fixable);
+  const rows = groups.map((g) => {
+    const open = pa.open[g.supplierCode];
+    const fixCount = g.rows.filter((r) => Object.keys(r.fix || {}).length).length;
+    const ruleText = (PA_RULE_TEXT[g.rule.kind] || (() => g.rule.kind))(g.rule);
+    return `<tr>
+      <td>${h(g.supplierCode)}</td>
+      <td>${g.brandName ? h(g.brandName) : `<span class="danger-text">연결된 pay 브랜드 없음</span>`}
+        <div class="muted">${h(ruleText)}${g.synced ? " · 상품동기화 중" : ""}</div>
+        ${g.supplyHold ? `<div class="muted">⚠ 공급가 일괄 보류: ${h(g.supplyHold)}</div>` : ""}</td>
+      <td>${money.format(g.total)}</td>
+      <td>${g.flagged ? `<b>${money.format(g.flagged)}</b>` : "0"}</td>
+      <td>${money.format(g.fixable)}</td>
+      <td>${money.format(g.benefit)}</td>
+      <td><button class="small ghost" data-pa-open="${h(g.supplierCode)}">${open ? "접기" : "상품 보기"}</button>
+        ${canApply && fixCount ? `<button class="small ghost" data-pa-select-group="${h(g.supplierCode)}" title="공급가가 비어 있던(=판매가) 상품과 소비자가만. 이미 다른 공급가가 들어 있는 상품은 한 줄씩 고르세요.">미입력 모두 선택</button>` : ""}</td>
+    </tr>${open ? `<tr><td colspan="7">${renderPriceAuditRows(g, canApply)}</td></tr>` : ""}`;
+  }).join("");
+  return `${head}<section class="panel">
+    <div class="panel-head"><h2>브랜드별</h2>
+      <label class="ps-inline"><input type="checkbox" data-pa-only-fixable ${pa.onlyFixable ? "checked" : ""}> 바로 맞출 수 있는 브랜드만</label></div>
+    <div class="panel-body"><div class="table-wrap" style="max-height:640px"><table class="ps-table">
+      <thead><tr><th>공급사</th><th>pay 브랜드 · 공급가 규칙</th><th>상품</th><th>확인 필요</th><th>바로 맞춤</th><th>혜택</th><th></th></tr></thead>
+      <tbody>${rows}</tbody></table></div>
+      ${canApply ? `<div class="toolbar">
+        <button class="primary" data-pa-apply ${selected.length && !running ? "" : "disabled"}>선택 ${selected.length}개 우프에 반영 (소비자가·공급가)</button>
+        <button data-pa-clear ${selected.length ? "" : "disabled"}>선택 해제</button>
+        <span class="muted">반영 직전에 카페24를 다시 읽어 값이 그대로일 때만 씁니다. 쓴 뒤 판매가가 바뀌면 즉시 되돌리고 멈춥니다.</span>
+      </div>` : ""}
+    </div></section>`;
+}
+
+function renderPriceAuditRows(g, canApply) {
+  const pa = paState();
+  if (!g.rows.length) return `<p class="muted">모두 규칙과 맞습니다.</p>`;
+  const won = (n) => (n ? money.format(n) : "-");
+  const cell = (now, want) => (want !== undefined && want !== now ? `${won(now)} → <b>${won(want)}</b>` : won(now));
+  return `<table class="ps-table"><thead><tr><th></th><th>우프 상품</th><th>판매가</th><th>소비자가</th><th>공급가</th><th>혜택가</th><th>확인할 점</th></tr></thead>
+    <tbody>${g.rows.map((r) => {
+      const fixable = Object.keys(r.fix || {}).length > 0;
+      return `<tr>
+        <td>${canApply && fixable ? `<input type="checkbox" data-pa-pick="${r.productNo}" ${pa.selected[r.productNo] ? "checked" : ""}>` : ""}</td>
+        <td><a href="${psWooofUrl(r.productNo)}" target="_blank" rel="noreferrer">${h(r.name)}</a>
+          <div class="muted">우프 ${r.productNo}${r.follow ? ` · 본사 할인 따라가는 중(${money.format(r.follow.sale)}원)` : ""}${r.appliedAt ? " · 방금 반영" : ""}</div></td>
+        <td>${cell(r.price, r.expected?.price)}</td>
+        <td>${cell(r.retail, r.fix?.retail_price ?? r.expected?.retail)}</td>
+        <td>${cell(r.supply, r.fix?.supply_price ?? r.expected?.supply)}</td>
+        <td>${r.benefit ? money.format(r.benefit) : ""}</td>
+        <td>${r.flags.map((f) => `<div>${h(f.text)}</div>`).join("")}${r.hold ? `<div class="muted">일괄 보류 — ${h(r.hold)}</div>` : ""}</td>
+      </tr>`;
+    }).join("")}</tbody></table>`;
+}
+
+function bindPriceAudit(on) {
+  const ps = psState();
+  on("[data-ps-price-audit]", "click", () => {
+    ps.priceAuditOpen = true;
+    renderApp();
+    loadPriceAudit();
+  });
+  if (!ps.priceAuditOpen) return;
+  const pa = paState();
+  on("[data-pa-run]", "click", async () => {
+    try {
+      const { job } = await api("/api/product-sync/price-audit/run", { method: "POST", body: {} });
+      pa.job = job;
+      loadPriceAudit();
+    } catch (error) { showToast(error.message, "error"); }
+  });
+  on("[data-pa-open]", "click", (event) => {
+    const key = event.currentTarget.dataset.paOpen;
+    pa.open[key] = !pa.open[key];
+    renderApp();
+  });
+  on("[data-pa-only-fixable]", "change", (event) => { pa.onlyFixable = event.currentTarget.checked; renderApp(); });
+  on("[data-pa-pick]", "change", (event) => { pa.selected[event.currentTarget.dataset.paPick] = event.currentTarget.checked; renderApp(); });
+  on("[data-pa-clear]", "click", () => { pa.selected = {}; renderApp(); });
+  on("[data-pa-select-group]", "click", (event) => {
+    const g = (pa.result?.groups || []).find((x) => x.supplierCode === event.currentTarget.dataset.paSelectGroup);
+    if (!g) return;
+    // 이미 다른 공급가가 들어 있는 상품(개별 공급가일 수 있음)은 한 줄씩 직접 고른다.
+    for (const r of g.rows) if (Object.keys(r.fix || {}).length && !r.flags.some((f) => f.code === "supply_differs")) pa.selected[r.productNo] = true;
+    pa.open[g.supplierCode] = true;
+    renderApp();
+  });
+  on("[data-pa-apply]", "click", async () => {
+    const items = paSelectedItems();
+    if (!items.length) return;
+    const supply = items.filter((i) => i.fix.supply_price !== undefined).length;
+    const retail = items.filter((i) => i.fix.retail_price !== undefined).length;
+    if (!confirm(`우프(카페24 기본몰) 상품 ${items.length}개를 바꿉니다.\n공급가 ${supply}개 · 소비자가 ${retail}개\n\n판매가는 바꾸지 않습니다. 공급가는 이후 카페24 주문서에 찍혀 입금요청 초안의 공급가로 들어옵니다.\n쓴 뒤 판매가가 같이 바뀌면 바로 되돌리고 멈춥니다.`)) return;
+    try {
+      const { job } = await api("/api/product-sync/price-audit/apply", { method: "POST", body: { items: items.map(({ productNo, fix }) => ({ productNo, fix })) } });
+      pa.job = job;
+      pa.selected = {};
+      loadPriceAudit();
+    } catch (error) { showToast(error.message, "error"); }
+  });
 }
 
 // 브랜드(공급사)마다 연결표·본사 상태·설정이 따로다. 탭으로 바꿔 본다.
@@ -12299,10 +12708,11 @@ function renderPsBrandTabs() {
     const dismissed = src.dismissed || {};
     const count = (src.issues || []).filter((issue) => dismissed[issue.key] !== issue.fingerprint).length
       + (src.candidates || []).length;
-    return `<button role="tab" class="${src.id === ps.sourceId ? "active" : ""}" data-ps-brand="${h(src.id)}">
+    return `<button role="tab" class="${src.id === ps.sourceId && !ps.priceAuditOpen ? "active" : ""}" data-ps-brand="${h(src.id)}">
       ${h(src.name)}${src.platform === "imweb" ? ` <span class="muted">아임웹</span>` : ""}
       ${count ? `<span class="ps-brand-count">${money.format(count)}</span>` : ""}</button>`;
-  }).join("")}</div>`;
+  }).join("")}
+    <button role="tab" class="${ps.priceAuditOpen ? "active" : ""}" data-ps-price-audit title="진열·판매 중인 모든 우프 상품의 소비자가·공급가를 브랜드 규칙과 대조">가격 점검</button></div>`;
 }
 
 // 카페24 연결·권한 안내. 상품 권한이 없으면 확인(읽기)부터 막힌다.
@@ -12404,6 +12814,7 @@ function psCandidates() {
 // 일괄 [우프에 반영] 대상: 반영할 값이 있고, 본사 할인 따라가기(promo)가 아닌 것. 할인은 [할인가 적용]으로만.
 const psBulk = (issue) => Boolean(issue.action) && issue.action.kind !== "promo";
 const PS_PROMO_TYPES = ["source_promo", "promo_change", "promo_end"];
+const PS_PRICE_TYPES = ["price", "option_price", "retail", "base_above"];
 
 // 본사 할인 적용·되돌리기 뒤 단가표(입금요청 기준) 반영 결과를 알린다.
 function psPromoNotesText(notes = []) {
@@ -12419,7 +12830,7 @@ function psFilteredIssues() {
   if (ps.issueFilter === "info") return issues.filter((issue) => !psBulk(issue));
   if (ps.issueFilter === "promo") return issues.filter((issue) => PS_PROMO_TYPES.includes(issue.type));
   if (["soldout", "restock"].includes(ps.issueFilter)) return issues.filter((issue) => issue.type === ps.issueFilter);
-  if (ps.issueFilter === "price") return issues.filter((issue) => issue.type === "price" || issue.type === "option_price");
+  if (ps.issueFilter === "price") return issues.filter((issue) => PS_PRICE_TYPES.includes(issue.type));
   if (ps.issueFilter === "hidden") return issues.filter((issue) => String(issue.wooofState || "").startsWith("F"));
   return issues.filter(psBulk);
 }
@@ -12434,7 +12845,7 @@ function renderPsIssues() {
     ["action", "반영 가능", count(psBulk)],
     ["soldout", "품절", count((i) => i.type === "soldout")],
     ["restock", "재입고", count((i) => i.type === "restock")],
-    ["price", "가격", count((i) => i.type === "price" || i.type === "option_price")],
+    ["price", "가격", count((i) => PS_PRICE_TYPES.includes(i.type))],
     ["info", "확인만", count((i) => !psBulk(i))],
     ...(count((i) => PS_PROMO_TYPES.includes(i.type)) ? [["promo", "본사 할인", count((i) => PS_PROMO_TYPES.includes(i.type))]] : []),
     ["hidden", "우프 미진열", count((i) => String(i.wooofState || "").startsWith("F"))],
@@ -12458,6 +12869,7 @@ function renderPsIssues() {
         <div class="muted">${h(issue.message)}</div>
         ${issue.autoError ? `<div class="danger-text">자동 변경 실패: ${h(issue.autoError)}</div>` : ""}
         ${canApply && issue.action?.kind === "promo" ? `<button class="small" data-ps-promo-apply="${h(issue.key)}" title="우프 판매가=본사 할인가, 소비자가=본사 정가로 바꿉니다. 카페24 혜택 할인이 걸린 상품은 건너뜁니다.">할인가 적용</button>` : ""}
+        ${canApply && issue.type === "source_promo" ? `<button class="small ghost" data-ps-base-set="${h(issue.key)}" title="본사가 늘 이 가격에 파는 상품이면 이 값을 기준 판매가(상시판매가)로 적습니다. 더 내려갈 때만 '본사 할인'으로 뜹니다.">상시할인으로 지정</button>` : ""}
         ${canApply && ["option_unmatched", "variant_unmatched", "filter_empty"].includes(issue.type) && !sameProduct ? `<button class="small ghost" data-ps-issue-link="${h(issue.wooofProductNo)}" title="이 상품의 연결(옵션 필터·옵션 이름 맞춤)을 고칩니다">옵션 연결</button>` : ""}</td>
       <td>${sameProduct
         ? `<span class="muted">${h(issue.productName)}</span>`
@@ -12643,7 +13055,9 @@ function renderPsLinks() {
       ${link.sourceSoldOut ? `<span class="ps-badge ps-red">본사 전체 품절</span>` : ""}
       ${detail.parked?.[String(link.wooofProductNo)] ? `<span class="ps-badge ps-gray">운영하지 않음</span>` : ""}
       ${link.promoFollow ? `<span class="ps-badge ps-blue" title="원래 판매가 ${money.format(link.promoFollow.before?.price || 0)}원">본사 할인 따라가는 중 ${money.format(link.promoFollow.sale || 0)}원</span>` : ""}
-      ${link.autoPromo ? `<span class="ps-badge ps-gray">할인 자동 따라가기</span>` : ""}</td>
+      ${link.autoPromo ? `<span class="ps-badge ps-gray">할인 자동 따라가기</span>` : ""}
+      ${link.basePrice ? `<span class="ps-badge ps-gray" title="기준 판매가(상시판매가)">기준 ${money.format(link.basePrice)}원</span>` : ""}
+      ${link.variantSources && Object.keys(link.variantSources).length ? `<span class="ps-badge ps-gray" title="${h(Object.entries(link.variantSources).map(([k, v]) => `${k} = 본사 ${v}`).join("\n"))}">옵션별 본사 ${Object.keys(link.variantSources).length}개</span>` : ""}</td>
     <td class="num">${link.issueCount ? `<a href="#" data-ps-goto-issues>${link.issueCount}건</a>` : `<span class="muted">0</span>`}</td>
     <td>${canApply ? `<button data-ps-link-edit="${h(link.wooofProductNo)}">수정·확인</button>` : ""}</td>
   </tr>`).join("");
@@ -12789,9 +13203,16 @@ function renderPsLinkForm() {
           <div><label>옵션값 번역 <span class="muted">(이 상품에만 쓰는 번역, 한 줄에 "본사 = 우프")</span></label>
             <textarea name="valueMap" rows="3" placeholder="Pale Blue = 페일 블루">${h(psMapToText(f.valueMap))}</textarea></div>
         </div>
+        <div class="field"><label>옵션별 본사 상품 <span class="muted">(우프 1상품의 옵션마다 본사 상품이 따로 있을 때만, 한 줄에 "우프 옵션 = 본사 상품번호". 예: A세트 = 800)</span></label>
+          <textarea name="variantSources" rows="3" placeholder="A세트 = 800&#10;B세트 = 801&#10;C세트 = 802">${h(psMapToText(f.variantSources))}</textarea>
+          <div class="muted" style="font-size:12px">적으면 품절·재입고·가격을 옵션마다 그 본사 상품으로 비교합니다(옵션 필터·옵션 대응표는 쓰지 않음). 판매가는 추가금 0원인 옵션의 본사 상품 기준, 나머지는 옵션 추가금으로 맞춥니다.</div></div>
         <div class="field"><label>메모</label><input name="note" value="${h(f.note || "")}"></div>
-        ${ps.detail?.priceMode === "table" ? `<div class="field"><label class="ps-inline"><input type="checkbox" name="autoPromo" ${f.autoPromo ? "checked" : ""}> 본사 할인 자동 따라가기</label>
-          <div class="muted" style="font-size:12px">본사가 할인하면 재고 확인 때 우프 판매가=할인가, 소비자가=정가로 바꾸고, 할인이 끝나면 원래 가격으로 되돌립니다. 공급가는 바꾸지 않습니다. 카페24 혜택 할인이 걸린 상품은 건너뜁니다.</div></div>` : ""}
+        ${ps.detail?.priceMode !== "member" ? `<div class="field two">
+          <div><label>기준 판매가(상시판매가) <span class="muted">(본사가 늘 할인가에 파는 상품만. 비우면 본사 정가)</span></label>
+            <input name="basePrice" inputmode="numeric" value="${h(f.basePrice || "")}" placeholder="비우면 본사 정가"></div>
+          <div><label class="ps-inline"><input type="checkbox" name="autoPromo" ${f.autoPromo ? "checked" : ""}> 본사 할인 자동 따라가기</label>
+            <div class="muted" style="font-size:12px">본사 판매가가 기준 판매가보다 내려가면 재고 확인 때 우프 판매가=할인가, 소비자가=정가로 바꾸고, 할인이 끝나면 원래 가격으로 되돌립니다. 공급가는 바꾸지 않습니다. 카페24 혜택 할인이 걸린 상품은 건너뜁니다.</div></div>
+        </div>` : ""}
         <div class="toolbar">
           <button class="primary" type="submit" ${f.saving ? "disabled" : ""}>${f.saving ? "저장 중…" : "저장하고 비교해 보기"}</button>
           ${f.existing ? `<button type="button" data-ps-link-check>저장 없이 비교</button>
@@ -12906,8 +13327,11 @@ function bindProductSync() {
   const sourcePath = `/api/product-sync/sources/${encodeURIComponent(ps.sourceId)}`;
 
   on("[data-ps-reload]", "click", () => loadProductSync());
+  bindPriceAudit(on);
   on("[data-ps-brand]", "click", (event) => {
     const next = event.currentTarget.dataset.psBrand;
+    if (ps.priceAuditOpen && next === ps.sourceId) { ps.priceAuditOpen = false; renderApp(); return; }
+    ps.priceAuditOpen = false;
     if (!next || next === ps.sourceId) return;
     ps.sourceId = next;
     ps.selected = [];
@@ -13050,7 +13474,15 @@ function bindProductSync() {
   on("[data-ps-promo-apply]", "click", async (event) => {
     const issue = (ps.detail?.issues || []).find((i) => i.key === event.currentTarget.dataset.psPromoApply);
     if (!issue) return;
-    const supply = prompt(`${issue.productName}\n우프 판매가를 본사 할인가 ${money.format(issue.to)}원으로, 소비자가를 본사 정가로 바꿉니다.\n(카페24 혜택 할인이 걸린 상품이면 이중 할인을 막으려고 건너뜁니다. 할인이 끝나면 '본사 할인 끝남'으로 되돌릴 수 있습니다.)\n\n행사 공급가(원)를 적으세요. 비우면 공급가는 그대로 둡니다.`, "");
+    // 행사 공급가 기본값: 수수료 브랜드는 할인가×(1−수수료율). 단가표·공급가형 브랜드는 직원이 적는다.
+    const rule = ps.detail?.priceRule || null;
+    const suggested = rule?.kind === "commission" ? Math.round(Number(issue.to) * (1 - rule.rate / 100)) : "";
+    const ruleText = rule?.kind === "commission" ? `${rule.brandName} 계약 수수료 ${rule.rate}% 기준으로 미리 채웠습니다.`
+      : rule?.kind === "catalog" ? `${rule.brandName}는 단가표 기준이라 본사와 정한 행사 공급가를 적으세요(단가표 행사 줄에도 들어갑니다). 단가표와 상품 매칭이 안 된 상품은 적용되지 않습니다.`
+      : rule?.kind === "manual" ? `${rule.brandName}는 공급가형이라 행사 공급가를 꼭 적어야 합니다(입금액 = 공급가 합계).`
+      : rule?.kind === "open" ? `${rule.brandName}는 공급가가 입금액에 영향이 없어 비워도 됩니다.`
+      : "본사와 정한 행사 공급가를 적으세요.";
+    const supply = prompt(`${issue.productName}\n우프 판매가를 본사 할인가 ${money.format(issue.to)}원으로, 소비자가를 본사 정가로 바꿉니다.\n(카페24 혜택 할인이 걸린 상품이면 이중 할인을 막으려고 건너뜁니다. 할인이 끝나면 '본사 할인 끝남'으로 되돌릴 수 있습니다.)\n\n행사 공급가(원) — ${ruleText}\n비우면 공급가는 그대로 둡니다.`, String(suggested));
     if (supply === null) return;
     try {
       const { job } = await api(`${sourcePath}/apply`, { method: "POST", body: { items: [{ key: issue.key, fingerprint: issue.fingerprint, promo: true, supplyPrice: supply }] } });
@@ -13282,7 +13714,8 @@ function bindProductSync() {
   on("[data-ps-search]", "click", async () => {
     const q = app.querySelector("[data-ps-search-q]")?.value?.trim() || "";
     if (!q) return;
-    ps.linkForm = { ...ps.linkForm, ...formObject(app.querySelector("[data-ps-link-form]")), optionMap: ps.linkForm.optionMap, valueMap: ps.linkForm.valueMap };
+    const typed = formObject(app.querySelector("[data-ps-link-form]"));
+    ps.linkForm = { ...ps.linkForm, ...typed, optionMap: ps.linkForm.optionMap, valueMap: ps.linkForm.valueMap, variantSources: psTextToMap(typed.variantSources) };
     ps.linkSearch = { q, loading: true };
     renderApp();
     try {
@@ -13306,8 +13739,12 @@ function bindProductSync() {
       sourceFilter: data.sourceFilter || "",
       optionMap: psTextToMap(data.optionMap),
       valueMap: psTextToMap(data.valueMap),
+      variantSources: psTextToMap(data.variantSources),
       note: data.note || "",
-      ...(ps.detail?.priceMode === "table" ? { autoPromo: Boolean(event.currentTarget.querySelector("[name=autoPromo]")?.checked) } : {})
+      ...(ps.detail?.priceMode !== "member" ? {
+        autoPromo: Boolean(event.currentTarget.querySelector("[name=autoPromo]")?.checked),
+        basePrice: Number(String(data.basePrice || "").replace(/[^0-9]/g, "")) || 0
+      } : {})
     };
     ps.linkForm = { ...ps.linkForm, ...body, saving: true };
     ps.linkCheck = { loading: true };
@@ -13325,6 +13762,16 @@ function bindProductSync() {
       ps.linkCheck = { error: error.message };
       renderApp();
     }
+  });
+  on("[data-ps-base-set]", "click", async (event) => {
+    const issue = (ps.detail?.issues || []).find((i) => i.key === event.currentTarget.dataset.psBaseSet);
+    if (!issue) return;
+    if (!confirm(`${issue.productName}\n본사 판매가 ${money.format(issue.to)}원을 이 상품의 기준 판매가(상시판매가)로 적습니다.\n\n우프 판매가가 이 값과 다르면 '판매가' 알림이 뜨고, 본사가 이보다 더 내려갈 때만 '본사 할인'으로 뜹니다.\n(연결 편집에서 언제든 지울 수 있습니다.)`)) return;
+    try {
+      await api(`${sourcePath}/links`, { method: "POST", body: { wooofProductNo: issue.wooofProductNo, sourceNo: issue.sourceNo, basePrice: issue.to } });
+      showToast("기준 판매가를 적었습니다.");
+      await loadProductSync({ silent: true });
+    } catch (error) { showToast(error.message, "error"); }
   });
   on("[data-ps-link-remove]", "click", async (event) => {
     const no = event.currentTarget.dataset.psLinkRemove;
