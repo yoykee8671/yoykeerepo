@@ -1,5 +1,5 @@
 import http from "node:http";
-import { readFile, writeFile, mkdir, stat, unlink, rm } from "node:fs/promises";
+import { readFile, writeFile, mkdir, stat, unlink, rm, rename } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -19,6 +19,9 @@ import * as shipForm from "./lib/ship-form.mjs";
 import * as teamAlerts from "./lib/team-alerts.mjs";
 import * as mailer from "./lib/mailer.mjs";
 import { createProductSyncService } from "./lib/product-sync-service.mjs";
+import * as priceModel from "./lib/price-model.mjs";
+import { createPriceAudit } from "./lib/price-audit.mjs";
+import * as cafe24Suppliers from "./lib/cafe24-suppliers.mjs";
 import { createErpStore } from "./lib/erp-store.mjs";
 import * as payments from "./lib/payment-requests.mjs";
 import * as cashReport from "./lib/cash-report.mjs";
@@ -542,9 +545,14 @@ function calculateBaseShippingFee(brand = {}, productSalesAmount = 0) {
 }
 
 function normalizePriceFields(entry = {}) {
-  const originalPrice = number(entry.originalPrice, number(entry.consumerPrice));
+  const blank = (v) => v === undefined || v === null || String(v).trim() === "";
+  const originalPrice = blank(entry.originalPrice) ? number(entry.consumerPrice) : number(entry.originalPrice);
+  // 할인금액은 '금액'이다(현재 판매가 = 원판매가 − 할인금액). 현재 판매가를 비워 두면 그렇게 채운다.
+  // 예전에는 number("") 가 0 을 돌려줘 빈칸이 0원으로 저장됐고, 0원 줄은 정산 단가표 매칭에서 빠졌다.
   const discountPrice = number(entry.discountPrice);
-  const currentSalePrice = number(entry.salePrice, discountPrice || originalPrice);
+  const currentSalePrice = blank(entry.salePrice)
+    ? Math.max(0, originalPrice - (discountPrice > 0 && discountPrice < originalPrice ? discountPrice : 0))
+    : number(entry.salePrice);
   return {
     originalPrice,
     consumerPrice: originalPrice,
@@ -564,7 +572,7 @@ function promotionRuleWithRefs(db, rule) {
 }
 
 function isPromotionRuleActive(rule, onDate = "") {
-  const targetDate = dateOnly(onDate) || now().slice(0, 10);
+  const targetDate = dateOnly(onDate) || kstToday();
   const from = dateOnly(rule.validFrom) || "0000-01-01";
   const to = dateOnly(rule.validTo) || "9999-12-31";
   return rule.isActive !== false && from <= targetDate && targetDate <= to;
@@ -2301,6 +2309,95 @@ const PAYMENT_SETTING_DEFAULTS = {
 };
 
 // 한국 시간 기준 오늘 (서버는 UTC 로 돈다).
+// 대조에서 기본으로 빼는 내부용 카페24 공급사(우프배송사입·개인결제창·우프테스트계정). 화면에서 바꿀 수 있다.
+const DEFAULT_IGNORED_SUPPLIERS = ["S00000PP", "S0000CBC", "S0000CAF"];
+
+async function cafe24SupplierView(db) {
+  const snap = await erp.get("cafe24Suppliers", "latest");
+  if (!snap) return { snapshot: null, suppliers: [], compare: null, ignored: DEFAULT_IGNORED_SUPPLIERS };
+  const ignored = new Set(snap.ignored || []);
+  const today = kstToday();
+  const brands = db.brands.map((b) => ({ ...effectiveBrand(b, today), id: b.id }));
+  // 대조에서 뺀(내부용) 공급사는 '연결 필요'에서만 뺀다 — 목록 전체에서 빼면 거기 연결된 공급사가 '목록에 없음'으로 뜬다.
+  const compare = cafe24Suppliers.compareSuppliers(snap.suppliers, brands);
+  compare.links = compare.links.filter((l) => !ignored.has(l.supplier.code));
+  // 한 코드에 정산 단위가 둘 이상인데 쇼핑몰 번호로 나뉘지 않은 곳(자동 수집 때 한쪽으로만 묶임)
+  const units = new Map();
+  for (const b of brands.filter((x) => x.isActive !== false && x.type !== "reference" && x.cafe24Supplier)) {
+    const k = String(b.cafe24Supplier).toUpperCase();
+    if (!units.has(k)) units.set(k, []);
+    units.get(k).push(b);
+  }
+  compare.shared = [...units.entries()].filter(([, list]) => list.length > 1)
+    .map(([code, list]) => ({ code, units: list.map((b) => ({ brandId: b.id, name: b.name, shopNo: b.cafe24ShopNo || null })), split: new Set(list.map((b) => b.cafe24ShopNo || 0)).size === list.length }));
+  return {
+    snapshot: { at: snap.at, by: snap.by, fileName: snap.fileName, count: snap.suppliers.length, managed: snap.suppliers.filter(cafe24Suppliers.isManaged).length },
+    suppliers: snap.suppliers,
+    ignored: [...ignored],
+    compare,
+    cycleLabels: cafe24Suppliers.CYCLE_LABEL
+  };
+}
+
+// 카페24 공급사로 ERP 공급사 초안 만들기. 계좌·사업자·배송비는 비워 둔다(카페24 목록의 값은 오래된 것이 많음).
+function draftBrandFromSupplier(s) {
+  const settlementType = s.cycle === "monthly_delivered" ? "consignment" : s.paymentKind === "buy" ? "prepay_supply" : "prepay_fee";
+  return {
+    id: id("brand"), sheetId: "", name: s.name, rawSheetName: s.name, type: "brand", settlementType,
+    commissionRate: s.paymentKind === "fee" ? s.commissionRate : 0, hasReceivable: false, receivableTotal: 0, consignmentDueDay: "",
+    isActive: true, starred: false, businessName: s.bizName || "", businessNumber: "", representativeName: "",
+    bankName: "", bankAccount: "", accountHolder: "", depositorName: "", cutoffNote: "", cutoffType: "", cutoffHour: "", requiredMemo: "",
+    googleSheetUrl: "", cafe24Supplier: s.code, cafe24ShopNo: null, operatedBrands: [], autoCreateRequests: false, bankLabel: "",
+    payAfterShipping: s.cycle === "daily_shipped", settlementDateBasis: s.cycle === "monthly_delivered" ? "delivered" : "order",
+    shippingPolicyType: "none", shippingFlatFee: 0, shippingThresholdAmount: 0, shippingThresholdFee: 0, shippingThresholdBase: "sales", shippingRule: "",
+    priceBasis: "cafe24", promotionSummary: "", ruleHistory: [], shareToken: crypto.randomBytes(12).toString("hex"),
+    note: "카페24 공급사 목록으로 만든 초안 — 계좌·사업자·배송비·수수료 확인 필요", createdAt: now(), updatedAt: now()
+  };
+}
+
+// 카페24 공급사코드: S + 영숫자 6~9자리. 이름을 넣으면 거절한다(연결은 코드로만).
+function cleanSupplierCode(value) {
+  const text = String(value || "").trim().toUpperCase();
+  if (!text) return "";
+  if (!/^S[0-9A-Z]{6,9}$/.test(text)) throw Object.assign(new Error(`카페24 공급사코드는 S로 시작하는 코드로 적어 주세요(예: S00000TM). 받은 값: ${String(value).slice(0, 30)}`), { status: 400 });
+  return text;
+}
+
+// 거래중 공급사끼리 같은 공급사코드 + 같은 쇼핑몰 번호를 쓰면 자동 입금요청·월 정산이 한쪽으로 섞인다 — 막는다.
+function assertNoCodeClash(db, unit) {
+  const code = String(unit.cafe24Supplier || "").toUpperCase();
+  if (!code || unit.isActive === false || unit.type === "reference") return;
+  const clash = db.brands.find((b) => b.id !== unit.id && b.isActive !== false && b.type !== "reference"
+    && String(b.cafe24Supplier || "").toUpperCase() === code && (b.cafe24ShopNo || null) === (unit.cafe24ShopNo || null));
+  if (clash) throw Object.assign(new Error(`카페24 공급사코드 ${code}는 이미 거래중인 '${clash.name}'에 연결돼 있습니다. B2B몰처럼 따로 정산하면 한쪽에 쇼핑몰 번호를 지정하세요.`), { status: 400 });
+}
+
+// 같은 공급사코드를 쓰는 정산 단위가 둘일 때(온라인 / B2B몰) 어느 쇼핑몰 주문을 받는지. 비우면 나머지 쇼핑몰 전부.
+function cleanShopNo(value) {
+  const n = Number(String(value ?? "").trim());
+  return Number.isInteger(n) && n > 1 && n < 100 ? n : null;
+}
+
+// 운영 브랜드: 한 공급사(거래처)가 운영하는 브랜드 이름들. 쉼표·줄바꿈으로 받는다.
+function cleanOperatedBrands(value) {
+  const list = Array.isArray(value) ? value.map((x) => (typeof x === "string" ? x : x?.name)) : String(value || "").split(/[,\n]/);
+  const seen = new Set();
+  const out = [];
+  for (const raw of list) {
+    const name = String(raw || "").trim().slice(0, 40);
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    out.push({ name });
+  }
+  return out.slice(0, 20);
+}
+
+// ISO 시각 → 한국 날짜(YYYY-MM-DD). 없거나 이상하면 "".
+function kstDateOf(iso) {
+  const t = Date.parse(String(iso || ""));
+  return Number.isFinite(t) ? new Date(t + 9 * 3600 * 1000).toISOString().slice(0, 10) : "";
+}
+
 function kstToday() {
   return new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
 }
@@ -2528,8 +2625,12 @@ async function writePostgresDb(db) {
   db.__rev = nextRev;
 }
 
+// 파일 저장(로컬·시험용 — 운영은 Postgres). 임시 파일에 쓴 뒤 바꿔치기해서, 쓰는 도중 다른 요청이
+// 반쯤 쓴 파일을 읽지 않게 한다.
 async function writeJson(file, value) {
-  await writeFile(file, `${JSON.stringify(value, null, 2)}\n`);
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  await writeFile(tmp, `${JSON.stringify(value, null, 2)}\n`);
+  await rename(tmp, file);
 }
 
 function addAudit(db, actor, action, entityType, entityId, summary, before, after) {
@@ -2911,12 +3012,21 @@ function distinctCafe24Suppliers(rows) {
 }
 
 // Does a cafe24 row belong to the given brand's supplier mapping?
-function cafe24RowMatchesBrand(row, brand) {
+// db 를 주면 같은 공급사코드를 나눠 쓰는 단위(온라인 / B2B몰)를 쇼핑몰 번호로 가른다 — 자동 입금요청 수집과 같은 규칙:
+// 쇼핑몰 번호를 정한 단위는 그 쇼핑몰 주문만, 안 정한 단위는 다른 단위가 가져가지 않은 쇼핑몰 주문만.
+// 쇼핑몰 칸이 없는 줄(올린 엑셀)은 기본몰(1)로 본다.
+function cafe24RowMatchesBrand(row, brand, db = null) {
   const target = String(brand.cafe24Supplier || "").trim().toUpperCase();
   if (!target) return false;
   const code = String(row["공급사"] || "").trim().toUpperCase();
   const name = String(row["공급사명"] || "").trim().toUpperCase();
-  return target === code || target === name;
+  if (!(target === code || target === name)) return false;
+  if (!db) return true;
+  const shop = Number(row["쇼핑몰"] || 1) || 1;
+  if (brand.cafe24ShopNo) return Number(brand.cafe24ShopNo) === shop;
+  const claimed = (db.brands || []).some((b) => b.id !== brand.id && b.isActive !== false && b.type !== "reference"
+    && String(b.cafe24Supplier || "").trim().toUpperCase() === target && Number(b.cafe24ShopNo) === shop);
+  return !claimed;
 }
 
 // cafe24 날짜 컬럼은 내보내기마다 형식이 다르다: "2026-06-15", "2026.7.7 12:19"
@@ -3095,11 +3205,13 @@ function catalogTokens(text) {
     .filter(Boolean);
 }
 
-function buildCanonPriceMatcher(db, brand) {
+// asOf: 그 날짜에 유효했던 단가표·별칭으로 맞춘다(주문일). 비우면 오늘.
+//   행사 기간 단가(본사 할인 따라가기)가 끝난 뒤 월말 정산을 돌려도 주문 당시 가격으로 계산되게.
+function buildCanonPriceMatcher(db, brand, asOf = "") {
   const strip = (s) => String(s || "").toLowerCase().replace(/\s+/g, "");
   const byCode = new Map();
   const entries = [];
-  for (const entry of getLatestPriceCatalog(db, brand.id)) {
+  for (const entry of getLatestPriceCatalog(db, brand.id, asOf)) {
     const priced = normalizePriceFields(entry);
     const hit = {
       key: strip(entry.itemName || entry.itemCode),
@@ -3118,7 +3230,7 @@ function buildCanonPriceMatcher(db, brand) {
       if (code && !byCode.has(code)) byCode.set(code, hit);
     }
   }
-  const today = now().slice(0, 10);
+  const today = dateOnly(asOf) || kstToday();
   for (const alias of db.priceAliases || []) {
     if (alias.brandId !== brand.id || alias.isActive === false) continue;
     const from = dateOnly(alias.validFrom) || "0000-01-01";
@@ -3224,11 +3336,11 @@ function applyCanonPricesToItems(items, canon) {
 // 정가 기준 브랜드의 카페24 자동수집 초안에도 위와 같은 단가표 보정을 적용한다.
 // 정산 때만 대조하면 이미 만들어진 입금요청이 카페24 결제액으로 굳어버리므로,
 // 초안 계산 시점부터 단가표 가격을 쓰고 매칭 실패는 자동선택에서 빼 사람이 보게 한다.
-function applyCatalogBasisToDraft(db, brand, lineItems) {
+function applyCatalogBasisToDraft(db, brand, lineItems, asOf = "") {
   if (brand.priceBasis !== "catalog") {
     return { lineItems, catalogMismatch: false, catalogUnmatched: [] };
   }
-  const canon = buildCanonPriceMatcher(db, brand);
+  const canon = buildCanonPriceMatcher(db, brand, asOf);
   if (!canon.hasCatalog) {
     return { lineItems, catalogMismatch: true, catalogUnmatched: [], catalogNote: "단가표에 등록된 품목이 없습니다" };
   }
@@ -3331,7 +3443,7 @@ function scanSettlementTargets(db, year, month, rowsForBasis) {
       targets.push({ ...base, status: "unmapped", orderCount: 0, itemCount: 0, cancelCount: 0, missingRequestCount: 0 });
       continue;
     }
-    const rows = rowsForBasis(base.dateBasis).filter((r) => cafe24RowMatchesBrand(r, brand));
+    const rows = rowsForBasis(base.dateBasis).filter((r) => cafe24RowMatchesBrand(r, brand, db));
     const split = splitCafe24RowsByMonth(brand, rows, monthPrefix);
     let itemCount = 0;
     let missingRequestCount = 0;
@@ -3397,7 +3509,7 @@ function computeSettlementResult(db, brand, year, month, cafe24Rows, bankRows) {
   }
 
   // data2: cafe24 rows for this brand
-  const brandRows = cafe24Rows.filter((r) => cafe24RowMatchesBrand(r, brand));
+  const brandRows = cafe24Rows.filter((r) => cafe24RowMatchesBrand(r, brand, db));
 
   const isConsignment = settlementType === "consignment";
   const { includedByOrder, allRowsByOrder, cancels, excludedCount } =
@@ -3417,8 +3529,14 @@ function computeSettlementResult(db, brand, year, month, cafe24Rows, bankRows) {
   // 금액 대조 기준: "catalog"(정가/단가표 — 예: 고공캣)이면 카페24 결제액 대신
   // 단가표 정가로 기대금액을 재계산해 검증한다. 기본은 카페24 결제액 기준.
   const priceBasis = brand.priceBasis === "catalog" ? "catalog" : "cafe24";
+  // 단가표는 주문일 기준(행사 단가가 끝난 뒤 정산해도 주문 당시 단가). 날짜마다 한 번만 만든다.
+  const canonCache = new Map();
+  const canonAt = (orderNo) => {
+    const date = cafe24DateOnly(String(orderNo || "").slice(0, 8)) || "";
+    if (!canonCache.has(date)) canonCache.set(date, buildCanonPriceMatcher(db, brand, date));
+    return canonCache.get(date);
+  };
   const canon = priceBasis === "catalog" ? buildCanonPriceMatcher(db, brand) : null;
-  const useCanonPrices = Boolean(canon && canon.hasCatalog);
   // 단가표에 없어서 보정하지 못한 품목. 조용히 카페24 금액으로 남는 자리라
   // 반드시 드러낸다.
   const canonMissed = new Set();
@@ -3439,8 +3557,9 @@ function computeSettlementResult(db, brand, year, month, cafe24Rows, bankRows) {
         seq++;
         const qty = Math.max(1, number(r["수량"], 1));
         // 정가 기준 브랜드는 카페24 결제액 대신 단가표 가격을 쓴다.
-        const hit = useCanonPrices ? canon.match(r["주문상품명(기본)"]) : null;
-        if (useCanonPrices && !hit) canonMissed.add(String(r["주문상품명(기본)"] || "").trim());
+        const useHere = priceBasis === "catalog" && canonAt(orderNo).hasCatalog;
+        const hit = useHere ? canonAt(orderNo).match(r["주문상품명(기본)"]) : null;
+        if (useHere && !hit) canonMissed.add(String(r["주문상품명(기본)"] || "").trim());
         const original = hit ? hit.original : cafe24UnitPrice(r);  // 소비자가(정가) 단가 = 판매가+옵션
         const lineDisc = hit ? 0 : number(r["상품별 추가할인금액"]);  // 라인 총 할인
         const discRate = original > 0 && qty > 0 ? Math.max(0, Number((lineDisc / (qty * original)).toFixed(4))) : 0;
@@ -3488,14 +3607,30 @@ function computeSettlementResult(db, brand, year, month, cafe24Rows, bankRows) {
     const orderBrand = ruleForOrder(orderNo, rowsOfOrder);
     const orderRate = number(orderBrand.commissionRate);
     const wooofSales = number(req.productSalesAmount);
-    if (priceBasis === "catalog" && canon.hasCatalog) {
+    if (priceBasis === "catalog" && canonAt(orderNo).hasCatalog) {
       // 정가 기준: 카페24 품목을 단가표 정가로 환산해 기대금액 계산.
-      let expected = 0;
-      const unmatched = [];
-      for (const r of rowsOfOrder) {
-        const hit = canon.match(r["주문상품명(기본)"]);
-        if (!hit) unmatched.push(String(r["주문상품명(기본)"] || "").trim());
-        else expected += hit.price * Math.max(1, number(r["수량"], 1));
+      // 주문일 단가표로 계산한다. 다르면 입금요청을 만든 날의 단가표로도 맞춰 본다 — 단가 개정을 며칠 늦게
+      // 넣으면(시작일 = 넣은 날) 그 사이 주문의 입금요청은 새 단가로 만들어졌기 때문이다. 이때는 오류가 아니라 경고.
+      const expectedWith = (matcher) => {
+        let total = 0;
+        const missed = [];
+        for (const r of rowsOfOrder) {
+          const hit = matcher.match(r["주문상품명(기본)"]);
+          if (!hit) missed.push(String(r["주문상품명(기본)"] || "").trim());
+          else total += hit.price * Math.max(1, number(r["수량"], 1));
+        }
+        return { total, missed };
+      };
+      const atOrder = expectedWith(canonAt(orderNo));
+      let expected = atOrder.total;
+      const unmatched = atOrder.missed;
+      if (!unmatched.length && wooofSales && Math.abs(expected - wooofSales) > 1) {
+        const madeOn = kstDateOf(req.createdAt);
+        const atMade = madeOn ? expectedWith(buildCanonPriceMatcher(db, brand, madeOn)) : null;
+        if (atMade && !atMade.missed.length && Math.abs(atMade.total - wooofSales) <= 1) {
+          warnings.push(`${orderNo}: 주문일 단가(${expected.toLocaleString()})가 아니라 입금요청을 만든 ${madeOn} 단가(${atMade.total.toLocaleString()})로 계산됐습니다 — 단가 개정 시작일을 확인하세요.`);
+          expected = atMade.total;
+        }
       }
       if (unmatched.length) {
         errors.push({
@@ -3556,10 +3691,12 @@ function computeSettlementResult(db, brand, year, month, cafe24Rows, bankRows) {
     const rawDetail = items.length ? items : explodeOrderRows(rowsOfOrder, wooofSales);
     // 정가 기준 브랜드는 단가표 가격으로 덮어쓴다. 카페24 결제액을 비중대로
     // 쪼갠 값이 아니라 고정 단가가 정산의 진실이다.
-    const detail = useCanonPrices ? applyCanonPricesToItems(rawDetail, canon) : rawDetail;
-    if (useCanonPrices) {
+    // 단가표 유무도 주문일 기준(오늘 단가표가 비었어도 그때 유효한 줄이 있으면 그 단가로).
+    const useCanonHere = priceBasis === "catalog" && canonAt(orderNo).hasCatalog;
+    const detail = useCanonHere ? applyCanonPricesToItems(rawDetail, canonAt(orderNo)) : rawDetail;
+    if (useCanonHere) {
       for (const it of rawDetail) {
-        if (!canon.match(it.itemName, it.itemCode, it.customVariantCode)) canonMissed.add(String(it.itemName || it.itemCode || "").trim());
+        if (!canonAt(orderNo).match(it.itemName, it.itemCode, it.customVariantCode)) canonMissed.add(String(it.itemName || it.itemCode || "").trim());
       }
     }
     const orderShip = number(req.shippingFee);
@@ -5939,7 +6076,7 @@ const MENU_REGISTRY = [
   { key: "dashboard", label: "대시보드", actions: ["view"] },
   { key: "requests", label: "입금요청", actions: ["view", "create", "edit", "delete", "pay"] },
   { key: "prices", label: "단가표", actions: ["view", "create", "edit", "delete"] },
-  { key: "brands", label: "브랜드", actions: ["view", "create", "edit", "delete"] },
+  { key: "brands", label: "공급사", actions: ["view", "create", "edit", "delete"] },
   { key: "admins", label: "관리자", actions: ["view", "create", "edit", "delete"] },
   { key: "audits", label: "이력", actions: ["view"] },
   { key: "archive", label: "아카이브", actions: ["view", "edit"] },
@@ -6361,20 +6498,29 @@ function sanitizePromotionTargets(raw) {
     .filter((item) => item.key !== "::");
 }
 
-function getLatestPriceCatalog(db, brandId = "") {
-  const today = now().slice(0, 10);
+function getLatestPriceCatalog(db, brandId = "", asOf = "") {
+  // 한국 날짜 기준. 시작일이 오늘 이후인 개정 줄은 '예정'이라 오늘 가격이 아니다 — 오늘 유효한 줄이
+  // 있으면 그 줄을 쓰고, 예정 줄밖에 없는 품목(새로 넣은 품목)만 가장 가까운 예정 줄을 쓴다.
+  const today = dateOnly(asOf) || kstToday();
   const grouped = new Map();
+  const upcoming = new Map();
   for (const entry of (db.priceEntries || []).filter((item) => item.isActive !== false)) {
     if (brandId && entry.brandId !== brandId) continue;
     if (entry.effectiveTo && entry.effectiveTo < today) continue;
     const key = `${entry.brandId}::${normalizeItemKey(entry.itemCode, entry.itemName)}`;
+    const nextDate = entry.effectiveFrom || "";
+    if (nextDate > today) {
+      const soon = upcoming.get(key);
+      if (!soon || nextDate < (soon.effectiveFrom || "")) upcoming.set(key, entry);
+      continue;
+    }
     const current = grouped.get(key);
     const currentDate = current?.effectiveFrom || "";
-    const nextDate = entry.effectiveFrom || "";
     if (!current || nextDate > currentDate || (nextDate === currentDate && entry.updatedAt > current.updatedAt)) {
       grouped.set(key, entry);
     }
   }
+  for (const [key, entry] of upcoming) if (!grouped.has(key)) grouped.set(key, entry);
   return Array.from(grouped.values())
     .sort((a, b) =>
       a.brandId === b.brandId
@@ -6702,7 +6848,7 @@ function applyImportedPriceWorkbook(db, actor, brand, rows) {
         discountPrice: row.discountPrice,
         salePrice: row.salePrice
       }),
-      effectiveFrom: dateOnly(row.effectiveFrom) || now().slice(0, 10),
+      effectiveFrom: dateOnly(row.effectiveFrom) || kstToday(),
       effectiveTo: dateOnly(row.effectiveTo) || "",
       note: String(row.note || "").trim(),
       isActive: row.isActive !== false && row.isActive !== "false"
@@ -7339,10 +7485,24 @@ async function clobeKeepAlive() {
 
 // 초안을 브랜드 규칙으로 계산한다. 화면에서 만드는 입금요청과 같은 경로를
 // 쓰므로, 자동 수집분과 수기 입력분의 금액 산출이 갈리지 않는다.
+// 카페24 자동 초안은 주문일 기준으로 계산한다 — 단가표(행사 단가 포함)·계약 수수료율 모두 월 정산서와 같은 날짜를 본다.
+// (예전에는 '오늘' 규칙이라 수수료율이 바뀐 달에 입금요청과 정산서가 어긋났다.)
+// 수동 입금요청의 규칙 기준일: 카페24 주문번호(YYYYMMDD-…)면 주문일, 아니면 입금예정일(없으면 오늘).
+function requestRuleDate(orderNo, expectedDepositDate = "") {
+  const text = String(orderNo || "").trim();
+  if (/^\d{8}-\d+/.test(text)) return cafe24DateOnly(text.slice(0, 8));
+  return dateOnly(expectedDepositDate) || "";
+}
+
+function draftAsOf(draft) {
+  return cafe24DateOnly(draft?.orderedAt) || cafe24DateOnly(String(draft?.orderNo || "").slice(0, 8)) || "";
+}
+
 function priceDraft(db, draft) {
-  const brand = db.brands.find((item) => item.id === draft.brandId) || {};
-  const catalog = applyCatalogBasisToDraft(db, brand, draft.lineItems);
-  const promotionContext = buildPromotionContext(db, brand, sanitizeLineItems(catalog.lineItems), "");
+  const asOf = draftAsOf(draft);
+  const brand = effectiveBrand(db.brands.find((item) => item.id === draft.brandId) || {}, asOf || kstToday());
+  const catalog = applyCatalogBasisToDraft(db, brand, draft.lineItems, asOf);
+  const promotionContext = buildPromotionContext(db, brand, sanitizeLineItems(catalog.lineItems), asOf);
   const calc = calculateSettlement({ lineItems: catalog.lineItems, _promotionContext: promotionContext }, brand);
   return {
     lineItems: calc.lineItems,
@@ -7367,9 +7527,11 @@ function priceDraft(db, draft) {
   };
 }
 
-function buildRequestFromDraft(db, brand, draft) {
-  const catalog = applyCatalogBasisToDraft(db, brand, draft.lineItems);
-  const promotionContext = buildPromotionContext(db, brand, sanitizeLineItems(catalog.lineItems), "");
+function buildRequestFromDraft(db, baseBrand, draft) {
+  const asOf = draftAsOf(draft);
+  const brand = effectiveBrand(baseBrand, asOf || kstToday());
+  const catalog = applyCatalogBasisToDraft(db, brand, draft.lineItems, asOf);
+  const promotionContext = buildPromotionContext(db, brand, sanitizeLineItems(catalog.lineItems), asOf);
   const calc = calculateSettlement({ lineItems: catalog.lineItems, _promotionContext: promotionContext }, brand);
   return {
     id: id("req"),
@@ -7426,6 +7588,49 @@ function buildRequestFromDraft(db, brand, draft) {
   };
 }
 
+// 본사 할인 따라가기 전 점검. 같은 공급사 코드의 pay 브랜드마다:
+//   단가표 기준(priceBasis=catalog) → 이 우프 상품이 단가표와 '상품 매칭'돼 있어야 한다. 없으면 카페24 판매가만
+//     내려가고 입금요청·정산은 원래 단가로 계산돼 할인을 우프가 전부 떠안는다.
+//   공급가를 상품마다 적는 브랜드(공급가형 등) → 행사 공급가를 적어야 한다. 비우면 원래 공급가로 입금된다.
+// 상품동기화 공급사 → pay 브랜드. 공급사 코드가 있으면 그것으로, 없으면(뮤니쿤트 등) 우프 상품명 앞말과 같은 이름의 브랜드.
+function brandsForSource(db, supplierCode, namePrefix = "") {
+  const code = String(supplierCode || "").trim().toUpperCase();
+  // 거래중지(비활성)·참고시트는 빼고 본다.
+  const live = (db.brands || []).filter((b) => b.isActive !== false && b.type !== "reference");
+  if (code) return live.filter((b) => String(b.cafe24Supplier || "").trim().toUpperCase() === code);
+  const prefix = String(namePrefix || "").trim();
+  if (!prefix) return [];
+  // 공급사 관리명이나 '운영 브랜드'에 그 이름이 있으면(예: 포사이어티 → 시카로)
+  return live.filter((b) => b.cafe24Supplier && (b.name === prefix || b.name.startsWith(`${prefix} `) || b.name.startsWith(`${prefix}(`)
+    || (b.operatedBrands || []).some((x) => x.name === prefix)));
+}
+
+async function promoGuardReason({ supplierCode, namePrefix, wooofProductNo, supply }) {
+  const db = await readDb();
+  const today = kstToday();
+  const brands = brandsForSource(db, supplierCode, namePrefix);
+  for (const brand of brands) {
+    const rule = priceModel.supplyRuleFor(effectiveBrand(brand, today));
+    if (rule.kind === "catalog") {
+      const links = (await erp.list("productLinks")).filter((l) => l.brandId === brand.id && Number(l.productNo) === Number(wooofProductNo) && l.status === "linked");
+      if (!links.length) return `${brand.name}는 단가표 기준 정산인데 이 상품이 단가표와 연결(단가표 › 상품 매칭)되어 있지 않습니다. 판매가만 내리면 입금요청·정산은 원래 단가로 계산되니, 매칭부터 하세요.`;
+    } else if (rule.kind === "manual" && !(Number(supply) > 0)) {
+      return `${brand.name}는 공급가 기준 정산이라 행사 공급가를 꼭 적어야 합니다(비우면 원래 공급가로 입금됩니다).`;
+    }
+  }
+  return "";
+}
+
+// 공급사 코드 → pay 브랜드의 오늘 공급가 규칙. 같은 코드에 브랜드가 여럿이면(온라인/B2B) 수수료 규칙이 있는 첫 브랜드.
+function sourcePriceRule(db, supplierCode, namePrefix = "") {
+  const brands = brandsForSource(db, supplierCode, namePrefix);
+  if (!brands.length) return { kind: "none" };
+  const today = kstToday();
+  const rules = brands.map((b) => ({ brand: b, rule: priceModel.supplyRuleFor(effectiveBrand(b, today)) }));
+  const pick = rules.find((r) => r.rule.kind === "commission") || rules[0];
+  return { ...pick.rule, brandId: pick.brand.id, brandName: pick.brand.name, settlementType: pick.brand.settlementType || "" };
+}
+
 // --- 공급사 상품 동기화 ----------------------------------------------------
 // 판단·저장·실행은 lib/product-sync-service.mjs 에 있다. 여기서는 카페24 토큰과
 // 저장소를 넘겨 주고 라우트만 잇는다.
@@ -7441,9 +7646,45 @@ const productSync = createProductSyncService({
   },
   api: cafe24,
   shopNos: async () => cafe24ShopNos(await readDb()),
+  // 본사 할인 따라가기/되돌리기 → 단가표 기준 정산 브랜드(패디펫 등)는 단가표에도 행사 기간 가격을 넣는다.
+  onPromo: (event) => syncPromoToCatalog(event),
+  // 따라가면 정산이 어긋나는 경우는 카페24를 바꾸기 전에 막는다(docs/price-model.md).
+  promoGuard: (event) => promoGuardReason(event),
+  // 신상품 등록 때 공급가 규칙(회원가 사이트는 본사 회원가)
+  supplyRuleForSource: async (src) => (src.priceMode === "member" ? { kind: "member" } : sourcePriceRule(await readDb(), src.supplierCode, src.namePrefix)),
   // 신상품을 미진열로 등록하면 우프_브랜드 방에 알린다(팀챗 알림 설정의 '신상품 미진열 등록').
   onRegistered: ({ brandName, products }) => {
     if (products.length) sendTeamAlert("product_registered", teamAlerts.productRegisteredNotice({ brandName, count: products.length, products }));
+  },
+  log: console
+});
+
+// 가격 점검 — 진열·판매 중 우프 상품의 소비자가·공급가를 브랜드 규칙과 대조(docs/price-model.md).
+const priceAudit = createPriceAudit({
+  withCafe24: async (run) => {
+    if (!cafe24.cafe24Configured()) throw new Error("카페24 연동 환경변수가 설정되지 않았습니다.");
+    const db = await readDb();
+    if (!db.cafe24 || typeof db.cafe24 !== "object") db.cafe24 = buildCafe24Namespace();
+    return withCafe24Token(db, run);
+  },
+  api: cafe24,
+  readDb,
+  listLinks: () => erp.list("productLinks"),
+  catalogFor: (db, brandId) => new Map(getLatestPriceCatalog(db, brandId).map((e) => [e.code, e])),
+  effectiveBrand,
+  today: () => kstToday(),
+  // 상품동기화로 본사 정가를 읽는 공급사 코드, 본사 할인을 따라가는 중인 우프 상품
+  syncInfo: async () => {
+    const state = await productSync.readState();
+    const codes = [];
+    const memberCodes = [];
+    const follows = new Map();
+    for (const src of Object.values(state.sources || {})) {
+      if (src.supplierCode) codes.push(src.supplierCode);
+      if (src.supplierCode && src.priceMode === "member") memberCodes.push(src.supplierCode);
+      for (const [no, link] of Object.entries(src.links || {})) if (link?.promoFollow) follows.set(Number(no), link.promoFollow);
+    }
+    return { codes, memberCodes, follows };
   },
   log: console
 });
@@ -7561,6 +7802,23 @@ async function routeProductSync(req, res, url, actor, db) {
       sendJson(res, 200, { products: await productSync.searchWooof(url.searchParams.get("q") || "") });
       return;
     }
+    if (pathname === "/api/product-sync/price-audit" && method === "GET") {
+      sendJson(res, 200, priceAudit.state());
+      return;
+    }
+    if (pathname === "/api/product-sync/price-audit/run" && method === "POST") {
+      sendJson(res, 202, { job: await priceAudit.run(actorInfo.name) });
+      return;
+    }
+    if (pathname === "/api/product-sync/price-audit/apply" && method === "POST") {
+      const body = await readBody(req);
+      const job = await priceAudit.apply(body.items, actorInfo.name, async (applied) => {
+        const fields = (a) => Object.entries(a.after).map(([k, v]) => `${k === "supply_price" ? "공급가" : "소비자가"} ${number(a.before[k]).toLocaleString("ko-KR")}→${number(v).toLocaleString("ko-KR")}`).join(", ");
+        await audit(`가격 점검 반영 ${applied.length}건: ${applied.slice(0, 20).map((a) => `${a.productNo}(${fields(a)})`).join(" / ")}${applied.length > 20 ? " …" : ""}`, "price-audit");
+      });
+      sendJson(res, 202, { job });
+      return;
+    }
     const jobMatch = pathname.match(/^\/api\/product-sync\/jobs\/([^/]+)$/);
     if (jobMatch && method === "GET") {
       const job = productSync.getJob(decodeURIComponent(jobMatch[1]));
@@ -7579,7 +7837,9 @@ async function routeProductSync(req, res, url, actor, db) {
     const sourceId = decodeURIComponent(m[1]);
     const rest = m[2] || "";
     if (rest === "" && method === "GET") {
-      sendJson(res, 200, await productSync.sourceDetail(sourceId));
+      const detail = await productSync.sourceDetail(sourceId);
+      // 이 공급사의 pay 브랜드 공급가 규칙 — [할인가 적용]의 행사 공급가 기본값에 쓴다(docs/price-model.md).
+      sendJson(res, 200, detail ? { ...detail, priceRule: sourcePriceRule(await readDb(), detail.supplierCode, detail.namePrefix) } : detail);
       return;
     }
     if (rest === "/run" && method === "POST") {
@@ -7595,7 +7855,9 @@ async function routeProductSync(req, res, url, actor, db) {
       // 화면에서 본 값(fingerprint)을 같이 받는다. 서버는 쓰기 직전에 다시 비교해서
       // 이 값과 같을 때만 쓴다.
       const items = (Array.isArray(body.items) ? body.items : [])
-        .map((item) => ({ key: String(item?.key || ""), fingerprint: String(item?.fingerprint ?? "") }))
+        .map((item) => ({ key: String(item?.key || ""), fingerprint: String(item?.fingerprint ?? ""),
+          // 본사 할인가 적용([할인가 적용]으로만). 행사 공급가는 비우면 그대로.
+          ...(item?.promo === true ? { promo: true, supplyPrice: Math.max(0, Math.round(Number(String(item.supplyPrice ?? "").replace(/,/g, "")) || 0)) } : {}) }))
         .filter((item) => item.key);
       if (!items.length) {
         sendJson(res, 400, { error: "반영할 항목을 고르세요." });
@@ -8006,6 +8268,73 @@ async function planSupplierOrder(db, brand, src, orderNo) {
   return { items, receiver };
 }
 
+// --- 본사 할인 따라가기 ↔ 단가표(입금요청을 단가표로 계산하는 브랜드) ---------------------------
+// 우프 판매가를 본사 할인가로 내리면, 단가표 기준 브랜드는 입금요청이 단가표 가격으로 계산되므로 단가표에도
+// 오늘부터 행사가 줄을 넣는다(판매가 = 할인가 + 옵션 추가금, 공급가 = 행사 공급가 — 품목이 하나일 때만, 아니면 그대로).
+// 할인이 끝나 되돌리면 그 줄을 닫는다(어제까지, 오늘 시작했으면 끈다). 단가표 ↔ 우프 품목은 '상품 매칭'(productLinks)으로 잇는다.
+async function syncPromoToCatalog({ sourceId, supplierCode, wooofProductNo, productName, follow, variants, actorName }) {
+  const db = await readDb();
+  const code = String(supplierCode || "").toUpperCase();
+  // 거래중지·참고시트(단가표 보관용)는 빼고 찾는다 — 같은 코드에 참고시트가 있어도 진짜 공급사 단가표에 넣게.
+  const brand = code && brandsForSource(db, code).find((b) => b.priceBasis === "catalog");
+  if (!brand) return null;
+  const links = (await erp.list("productLinks")).filter((l) => l.brandId === brand.id && Number(l.productNo) === Number(wooofProductNo) && l.status === "linked");
+  const today = kstToday();
+  const actor = { name: actorName || "상품동기화", email: "" };
+  if (!follow) {
+    const open = (db.priceEntries || []).filter((e) => e.brandId === brand.id && e.isActive !== false
+      && Number(e.promoFrom?.wooofProductNo) === Number(wooofProductNo) && (!e.effectiveTo || e.effectiveTo >= today));
+    if (!open.length) return null;
+    const y = new Date(Date.now() + 9 * 3600 * 1000 - 86400000).toISOString().slice(0, 10);
+    for (const e of open) {
+      const before = { effectiveTo: e.effectiveTo, isActive: e.isActive };
+      if (String(e.effectiveFrom) < today) e.effectiveTo = y; else e.isActive = false;
+      e.updatedAt = now();
+      addAudit(db, actor, "update", "price_entry", e.id, `${e.itemName} 본사 할인 끝남 → 행사가 종료 (${productName})`, before, { effectiveTo: e.effectiveTo, isActive: e.isActive });
+    }
+    await writeDb(db);
+    return { wooofProductNo, brandName: brand.name, closed: open.length };
+  }
+  if (!links.length) {
+    return { wooofProductNo, brandName: brand.name, warning: `${brand.name}은 단가표로 입금요청을 계산하는데, 우프 ${wooofProductNo}(${productName})이 단가표 › 상품 매칭에 연결돼 있지 않아 단가표에 행사가를 넣지 못했습니다. 입금요청 금액을 확인하세요.` };
+  }
+  const catalog = new Map(getLatestPriceCatalog(db, brand.id).map((e) => [e.code, e]));
+  const addOf = new Map((variants || []).map((v) => [v.variantCode, v.add]));
+  const single = new Set(links.map((l) => l.entryCode)).size === 1;
+  const added = [];
+  for (const link of links) {
+    const base = catalog.get(link.entryCode);
+    if (!base) continue;
+    const sale = Math.round(Number(follow.sale) + Number(addOf.get(link.variantCode) || 0));
+    const original = number(base.originalPrice || base.consumerPrice) || Math.round(Number(follow.original) + Number(addOf.get(link.variantCode) || 0));
+    // 같은 행사(같은 상품, 오늘 시작)면 새 줄 대신 고친다(할인가가 바뀐 경우). 이전 날 시작한 행사가는 어제까지로 닫는다.
+    const prior = (db.priceEntries || []).filter((e) => e.brandId === brand.id && e.code === base.code && e.isActive !== false
+      && Number(e.promoFrom?.wooofProductNo) === Number(wooofProductNo) && (!e.effectiveTo || e.effectiveTo >= today));
+    const sameDay = prior.find((e) => e.effectiveFrom === today);
+    for (const e of prior) if (e !== sameDay) { e.effectiveTo = new Date(Date.now() + 9 * 3600 * 1000 - 86400000).toISOString().slice(0, 10); e.updatedAt = now(); }
+    const supplyPrice = single && follow.supply ? Math.round(Number(follow.supply)) : number(base.supplyPrice);
+    const fields = { currentSalePrice: sale, salePrice: sale, discountPrice: Math.max(0, original - sale), originalPrice: original, consumerPrice: original, supplyPrice };
+    if (sameDay) {
+      Object.assign(sameDay, fields, { updatedAt: now() });
+      added.push(sameDay.code);
+      continue;
+    }
+    const entry = {
+      id: id("price"), code: base.code, brandId: brand.id, itemCode: base.itemCode || "", itemName: base.itemName || "", spec: base.spec || "", unit: base.unit || "",
+      barcode: base.barcode || "", note: `본사 할인 따라가기(${sourceId}) · 우프 ${wooofProductNo}`, isActive: true,
+      effectiveFrom: today, effectiveTo: "", ...fields,
+      promoFrom: { sourceId, wooofProductNo: Number(wooofProductNo), at: now(), supplyEstimated: !(single && follow.supply) },
+      createdAt: now(), updatedAt: now()
+    };
+    db.priceEntries.push(entry);
+    addAudit(db, actor, "create", "price_entry", entry.id, `${entry.itemName} 본사 할인 행사가 ${sale.toLocaleString("ko-KR")}원 (오늘부터, ${productName})`, null, entry);
+    added.push(entry.code);
+  }
+  if (added.length) await writeDb(db);
+  return { wooofProductNo, brandName: brand.name, added: added.length, codes: added,
+    ...(single || !follow.supply ? {} : { warning: "품목이 여러 개라 행사 공급가는 단가표 각 품목에 넣지 않았습니다(기존 공급가 유지). 단가표에서 확인하세요." }) };
+}
+
 // 아임웹 공급사 로그인 계정을 읽기 모듈에 건넨다. 상품마다 묻기 때문에 1분 동안 기억한다.
 const supplierLoginCache = new Map();
 imwebSource.setCredentialResolver(async (origin) => {
@@ -8095,6 +8424,7 @@ async function routeApi(req, res, url) {
       [/^\/api\/brands\/[^/]+$/, "DELETE", "brands", "delete"],
       [/^\/api\/price-entries$/, "POST", "prices", "create"],
       [/^\/api\/price-entries\/import$/, "POST", "prices", "create"],
+      [/^\/api\/price-entries\/fill-sale$/, "POST", "prices", "edit"],
       [/^\/api\/brands\/[^/]+\/rules\/[^/]+$/, "DELETE", "brands", "edit"],
       [/^\/api\/price-entries\/[^/]+$/, "PUT", "prices", "edit"],
       [/^\/api\/price-entries\/[^/]+$/, "DELETE", "prices", "delete"],
@@ -8109,6 +8439,91 @@ async function routeApi(req, res, url) {
 
   if (pathname === "/api/dashboard" && method === "GET") {
     sendJson(res, 200, dashboard(db));
+    return;
+  }
+
+  // --- 카페24 공급사 목록 ↔ ERP 공급사 대조 (docs/supplier-model.md) -----------------
+  // 카페24 앱에 공급사 읽기 권한이 없어, 관리자에서 내려받은 공급사 목록(CSV/엑셀)을 올려 쓴다.
+  if (pathname === "/api/cafe24-suppliers" && method === "GET") {
+    if (!requirePermission(actor, res, "brands", "view")) return;
+    sendJson(res, 200, await cafe24SupplierView(db));
+    return;
+  }
+  if (pathname === "/api/cafe24-suppliers/import" && method === "POST") {
+    if (!requirePermission(actor, res, "brands", "edit")) return;
+    const body = await readBody(req);
+    const name = String(body.fileName || "");
+    let list;
+    if (/\.(xlsx|xlsm|xls)$/i.test(name)) {
+      let sheets;
+      try { sheets = await parseXlsxAllSheets(String(body.fileBase64 || ""), name); }
+      catch { throw Object.assign(new Error("엑셀을 읽지 못했습니다. 카페24 공급사관리에서 내려받은 CSV를 그대로 올려 주세요."), { status: 400 }); }
+      const first = Object.values(sheets)[0] || [];
+      list = cafe24Suppliers.parseSupplierObjects(first);
+    } else {
+      list = cafe24Suppliers.parseSupplierList(cafe24Suppliers.decodeSupplierFile(Buffer.from(String(body.fileBase64 || ""), "base64")));
+    }
+    const prev = await erp.get("cafe24Suppliers", "latest");
+    await erp.put("cafe24Suppliers", { id: "latest", at: now(), by: actor.name || actor.email || "", fileName: name.slice(0, 120), suppliers: list,
+      ignored: prev?.ignored || DEFAULT_IGNORED_SUPPLIERS });
+    addAudit(db, actor, "update", "cafe24_suppliers", "latest", `카페24 공급사 목록 올림 (${list.length}개, 관리 대상 ${list.filter(cafe24Suppliers.isManaged).length}개)`, null, null);
+    await writeDb(db);
+    sendJson(res, 200, { ...(await cafe24SupplierView(db)), droppedBizNo: list.droppedBizNo || 0 });
+    return;
+  }
+  if (pathname === "/api/cafe24-suppliers/action" && method === "POST") {
+    if (!requirePermission(actor, res, "brands", "edit")) return;
+    const body = await readBody(req);
+    const snap = await erp.get("cafe24Suppliers", "latest");
+    const supplier = (snap?.suppliers || []).find((x) => x.code === String(body.code || "").toUpperCase()) || null;
+    const brand = body.brandId ? db.brands.find((b) => b.id === body.brandId) : null;
+    const before = brand ? { ...brand } : null;
+    const action = String(body.action || "");
+    let summary = "";
+    if (action === "ignore" || action === "unignore") {
+      if (!snap || !supplier) throw Object.assign(new Error("카페24 공급사 목록을 먼저 올려 주세요."), { status: 400 });
+      const set = new Set(snap.ignored || []);
+      if (action === "ignore") set.add(supplier.code); else set.delete(supplier.code);
+      await erp.put("cafe24Suppliers", { ...snap, ignored: [...set] });
+      summary = `카페24 공급사 ${supplier.code} ${supplier.name} ${action === "ignore" ? "대조 제외(내부용)" : "대조 제외 해제"}`;
+      addAudit(db, actor, "update", "cafe24_suppliers", supplier.code, summary, null, null);
+    } else if (action === "create") {
+      if (!requirePermission(actor, res, "brands", "create")) return;
+      if (!supplier) throw Object.assign(new Error("카페24 공급사를 찾지 못했습니다."), { status: 400 });
+      if (db.brands.some((b) => String(b.cafe24Supplier || "").toUpperCase() === supplier.code && b.type !== "reference")) {
+        throw Object.assign(new Error("이미 이 공급사코드에 연결된 ERP 공급사가 있습니다."), { status: 400 });
+      }
+      const draft = draftBrandFromSupplier(supplier);
+      Object.assign(draft, normalizeShippingPolicy(draft, draft));
+      db.brands.unshift(draft);
+      summary = `카페24 공급사 ${supplier.code} ${supplier.name}로 ERP 공급사 '${draft.name}' 만듦(계좌·수수료 확인 필요)`;
+      addAudit(db, actor, "create", "brand", draft.id, summary, null, draft);
+      await writeDb(db);
+      sendJson(res, 200, { ...(await cafe24SupplierView(db)), createdBrandId: draft.id });
+      return;
+    } else {
+      if (!brand) throw Object.assign(new Error("ERP 공급사를 찾지 못했습니다."), { status: 404 });
+      if (action === "link") {
+        if (!supplier) throw Object.assign(new Error("카페24 공급사를 찾지 못했습니다."), { status: 400 });
+        assertNoCodeClash(db, { ...brand, cafe24Supplier: supplier.code });
+        brand.cafe24Supplier = supplier.code;
+        summary = `${brand.name} ↔ 카페24 공급사 ${supplier.code} ${supplier.name} 연결`;
+      } else if (action === "deactivate" || action === "activate") {
+        if (action === "activate") assertNoCodeClash(db, { ...brand, isActive: true });
+        brand.isActive = action === "activate";
+        summary = `${brand.name} ${action === "activate" ? "거래 재개(활성)" : "거래중지(비활성)"} — 카페24 공급사 대조`;
+      } else if (action === "payAfterShipping") {
+        brand.payAfterShipping = body.value !== false;
+        summary = `${brand.name} 출고 후 입금 ${brand.payAfterShipping ? "켬" : "끔"} — 카페24 정산주기 대조`;
+      } else {
+        throw Object.assign(new Error("알 수 없는 작업입니다."), { status: 400 });
+      }
+      brand.updatedAt = now();
+      addAudit(db, actor, "update", "brand", brand.id, summary, before, brand);
+    }
+    if (!summary) throw Object.assign(new Error("바뀐 것이 없습니다."), { status: 400 });
+    await writeDb(db);
+    sendJson(res, 200, await cafe24SupplierView(db));
     return;
   }
 
@@ -8384,7 +8799,7 @@ async function routeApi(req, res, url) {
       barcode: String(body.barcode || "").trim(),
       supplyPrice: number(body.supplyPrice),
       ...normalizePriceFields(body),
-      effectiveFrom: dateOnly(body.effectiveFrom) || now().slice(0, 10),
+      effectiveFrom: dateOnly(body.effectiveFrom) || kstToday(),
       effectiveTo: dateOnly(body.effectiveTo) || "",
       note: String(body.note || "").trim(),
       isActive: body.isActive !== false && body.isActive !== "false",
@@ -8426,6 +8841,39 @@ async function routeApi(req, res, url) {
     return;
   }
 
+  // 현재 판매가가 0원으로 저장된 줄 채우기(예전 빈칸 = 0원 저장 버그). 0원 줄은 정산 단가표 매칭에서 빠진다.
+  //   채우는 값 = 원판매가 − 할인금액(할인금액이 없으면 원판매가). dryRun 이면 개수만.
+  if (pathname === "/api/price-entries/fill-sale" && method === "POST") {
+    const body = await readBody(req);
+    const targets = (db.priceEntries || []).filter((e) => e.isActive !== false
+      && (!body.brandId || e.brandId === body.brandId)
+      && !(number(e.salePrice) > 0) && number(e.originalPrice || e.consumerPrice) > 0);
+    const byBrand = {};
+    for (const e of targets) {
+      const name = db.brands.find((b) => b.id === e.brandId)?.name || e.brandId;
+      byBrand[name] = (byBrand[name] || 0) + 1;
+    }
+    if (body.dryRun !== false) {
+      // 미리보기: 몇 줄만 보여 주고, 할인금액이 원판매가의 절반 이상이면(예전에 '할인가'를 할인금액 칸에 적은 줄일 수 있음) 따로 센다.
+      const sample = targets.slice(0, 5).map((e) => ({ itemName: e.itemName, originalPrice: number(e.originalPrice || e.consumerPrice), discountPrice: number(e.discountPrice),
+        fill: normalizePriceFields({ ...e, salePrice: "" }).currentSalePrice }));
+      const bigDiscount = targets.filter((e) => number(e.discountPrice) >= number(e.originalPrice || e.consumerPrice) / 2).length;
+      sendJson(res, 200, { count: targets.length, byBrand, sample, bigDiscount });
+      return;
+    }
+    const at = now();
+    for (const e of targets) {
+      const fixed = normalizePriceFields({ ...e, salePrice: "", currentSalePrice: "" });
+      e.salePrice = fixed.currentSalePrice;
+      e.currentSalePrice = fixed.currentSalePrice;
+      e.updatedAt = at;
+    }
+    addAudit(db, actor, "update", "price_entry", "", `단가표 현재 판매가 0원 줄 ${targets.length}개 채움 (${Object.entries(byBrand).map(([k, v]) => `${k} ${v}`).join(", ")})`, null, null);
+    await writeDb(db);
+    sendJson(res, 200, { count: targets.length, byBrand });
+    return;
+  }
+
   const priceEntryMatch = pathname.match(/^\/api\/price-entries\/([^/]+)$/);
   if (priceEntryMatch && method === "PUT") {
     const body = await readBody(req);
@@ -8439,8 +8887,10 @@ async function routeApi(req, res, url) {
       if (key in body) entry[key] = String(body[key] || "").trim();
     }
     for (const key of ["supplyPrice", "consumerPrice", "originalPrice", "discountPrice", "salePrice"]) {
-      if (key in body) entry[key] = number(body[key]);
+      // 현재 판매가를 비우면 빈칸 그대로 넘겨 normalizePriceFields 가 원판매가−할인금액으로 채운다(0원 저장 방지).
+      if (key in body) entry[key] = key === "salePrice" && String(body[key] ?? "").trim() === "" ? "" : number(body[key]);
     }
+    if ("salePrice" in body && entry.salePrice === "") entry.currentSalePrice = "";
     Object.assign(entry, normalizePriceFields(entry));
     if ("effectiveFrom" in body) entry.effectiveFrom = dateOnly(body.effectiveFrom) || entry.effectiveFrom;
     if ("effectiveTo" in body) entry.effectiveTo = dateOnly(body.effectiveTo) || "";
@@ -8766,7 +9216,9 @@ async function routeApi(req, res, url) {
       cutoffHour: body.cutoffHour || inferCutoffHour(body.cutoffNote || ""),
       requiredMemo: body.requiredMemo || "",
       googleSheetUrl: body.googleSheetUrl || "",
-      cafe24Supplier: String(body.cafe24Supplier || "").trim(),
+      cafe24Supplier: cleanSupplierCode(body.cafe24Supplier),
+      cafe24ShopNo: cleanShopNo(body.cafe24ShopNo),
+      operatedBrands: cleanOperatedBrands(body.operatedBrands),
       autoCreateRequests: body.autoCreateRequests === true || body.autoCreateRequests === "true",
       bankLabel: String(body.bankLabel || "").trim(),
       transferAccountId: String(body.transferAccountId || "").trim(),
@@ -8782,9 +9234,10 @@ async function routeApi(req, res, url) {
     Object.assign(brand, normalizeShippingPolicy(body, brand));
     applyTransferAccount(db, brand);
     if (!brand.name) {
-      sendJson(res, 400, { error: "브랜드명은 필수입니다." });
+      sendJson(res, 400, { error: "공급사 관리명은 필수입니다." });
       return;
     }
+    assertNoCodeClash(db, brand);
     db.brands.unshift(brand);
     addAudit(db, actor, "create", "brand", brand.id, `${brand.name} 브랜드 생성`, null, brand);
     await writeDb(db);
@@ -9019,6 +9472,16 @@ async function routeApi(req, res, url) {
       return;
     }
     const before = { ...brand };
+    // 카페24 연결 검사는 brand 를 고치기 전에 한다 — 검사에서 막혔는데 반쯤 고친 값이 캐시에 남으면
+    // 다른 요청의 저장 때 같이 기록된다. 코드는 바뀔 때만 검사한다(예전 이름 연결 공급사도 다른 칸은 저장되게).
+    const nextCode = "cafe24Supplier" in body && String(body.cafe24Supplier || "").trim().toUpperCase() !== String(before.cafe24Supplier || "").toUpperCase()
+      ? cleanSupplierCode(body.cafe24Supplier) : String(before.cafe24Supplier || "");
+    const nextShop = "cafe24ShopNo" in body ? cleanShopNo(body.cafe24ShopNo) : (before.cafe24ShopNo || null);
+    const nextActive = "isActive" in body ? !(body.isActive === false || body.isActive === "false") : before.isActive !== false;
+    const nextType = "type" in body ? body.type : before.type;
+    if (nextCode !== String(before.cafe24Supplier || "") || nextShop !== (before.cafe24ShopNo || null) || nextActive !== (before.isActive !== false) || nextType !== before.type) {
+      assertNoCodeClash(db, { id: brand.id, cafe24Supplier: nextCode, cafe24ShopNo: nextShop, isActive: nextActive, type: nextType });
+    }
     for (const key of [
       "name",
       "type",
@@ -9096,6 +9559,10 @@ async function routeApi(req, res, url) {
       brand.autoCreateRequests = body.autoCreateRequests === true || body.autoCreateRequests === "true";
     }
     if (brand.priceBasis !== "catalog") brand.priceBasis = "cafe24";
+    // 카페24 공급사 연결은 코드(S…)로만 한다(위에서 검사한 값) — docs/supplier-model.md
+    brand.cafe24Supplier = nextCode;
+    brand.cafe24ShopNo = nextShop;
+    if ("operatedBrands" in body) brand.operatedBrands = cleanOperatedBrands(body.operatedBrands);
     brand.commissionRate = number(brand.commissionRate);
     brand.receivableTotal = number(brand.receivableTotal);
     brand.hasReceivable = brand.hasReceivable === true || brand.hasReceivable === "true";
@@ -9169,6 +9636,12 @@ async function routeApi(req, res, url) {
       sendJson(res, 404, { error: "브랜드를 찾을 수 없습니다." });
       return;
     }
+    // 입금요청이 있는 공급사를 지우면 지난 입금요청·정산의 공급사가 비어 버린다 — 거래중지(비활성)로 돌리게 한다.
+    const used = db.requests.filter((item) => item.brandId === db.brands[index].id && item.status !== "deleted").length;
+    if (used) {
+      sendJson(res, 409, { error: `입금요청 ${used}건이 연결돼 있어 지울 수 없습니다. 수정 화면에서 '거래중지(비활성)'로 돌리세요.` });
+      return;
+    }
     const [before] = db.brands.splice(index, 1);
     const isLockedReq = await lockedRequestFilter();
     for (const request of db.requests.filter((item) => item.brandId === before.id && !isLockedReq(item))) {
@@ -9214,8 +9687,11 @@ async function routeApi(req, res, url) {
     const body = await readBody(req);
     if (!(await guardOpenMonth(res, monthly.requestMonth({ orderNo: normalizeOrderNo(body.orderNo), createdAt: now() })))) return;
     const brand = db.brands.find((item) => item.id === body.brandId);
-    const promotionContext = brand ? buildPromotionContext(db, brand, sanitizeLineItems(body.lineItems), body.expectedDepositDate, body.promotionRuleId) : null;
-    const calc = calculateSettlement({ ...body, _promotionContext: promotionContext }, brand);
+    // 카페24 주문번호면 주문일 기준 규칙(자동 초안·월 정산서와 같게), 아니면 입금예정일 기준.
+    const ruleDate = requestRuleDate(body.orderNo, body.expectedDepositDate);
+    const ruleBrand = brand ? effectiveBrand(brand, ruleDate || kstToday()) : brand;
+    const promotionContext = brand ? buildPromotionContext(db, ruleBrand, sanitizeLineItems(body.lineItems), ruleDate, body.promotionRuleId) : null;
+    const calc = calculateSettlement({ ...body, _promotionContext: promotionContext }, ruleBrand);
     const request = {
       id: id("req"),
       brandId: body.brandId || "",
@@ -9498,13 +9974,15 @@ async function routeApi(req, res, url) {
       if (key in body) request[key] = String(body[key] ?? "").trim().slice(0, 50);
     }
     const brand = db.brands.find((item) => item.id === request.brandId);
+    const ruleDate = requestRuleDate(body.orderNo || request.orderNo, body.expectedDepositDate || request.expectedDepositDate);
+    const ruleBrand = brand ? effectiveBrand(brand, ruleDate || kstToday()) : brand;
     const promotionContext = brand ? buildPromotionContext(
-      db, brand,
+      db, ruleBrand,
       sanitizeLineItems(body.lineItems || request.lineItems),
-      body.expectedDepositDate || request.expectedDepositDate,
+      ruleDate,
       "promotionRuleId" in body ? body.promotionRuleId : request.promotionRuleId
     ) : null;
-    const calc = calculateSettlement({ ...request, ...body, _promotionContext: promotionContext }, brand);
+    const calc = calculateSettlement({ ...request, ...body, _promotionContext: promotionContext }, ruleBrand);
     Object.assign(request, calc);
     if (request.settlementType === "consignment" && request.status === "pending") {
       request.status = "consignment_unpaid";
@@ -15708,6 +16186,13 @@ const server = http.createServer(async (req, res) => {
     // 동시 저장 충돌은 서버 오류가 아니라 다시 시도하면 되는 상황이다.
     if (error.status === 409) {
       sendJson(res, 409, { error: error.message });
+      return;
+    }
+    // 입력 검사에서 던진 오류(400대)는 그 문구 그대로 돌려준다.
+    if (error.status >= 400 && error.status < 500) {
+      // 검사에서 막힌 요청이 캐시의 db 를 건드렸을 수 있으니 다음 요청은 저장본을 다시 읽게 한다.
+      cachedDb = null;
+      sendJson(res, error.status, { error: error.message });
       return;
     }
     console.error(error);
