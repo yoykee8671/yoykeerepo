@@ -7589,7 +7589,8 @@ function renderPurchaseOrderPreviewOverlay(poId) {
             <div class="po-doc-totals">
               <div class="po-doc-total-row"><span>총 공급가액</span><span class="num">${money.format(po.subtotal || 0)}</span></div>
               <div class="po-doc-total-row"><span>총 부가세</span><span class="num">${money.format(po.vat || 0)}</span></div>
-              <div class="po-doc-total-row po-doc-total-row-grand"><span>총 합계금액</span><span class="num">${money.format(po.total || 0)}</span></div>
+              ${po.roundingAdjust ? `<div class="po-doc-total-row"><span>끝전 처리</span><span class="num">${po.roundingAdjust > 0 ? "+" : ""}${money.format(po.roundingAdjust)}</span></div>` : ""}
+              <div class="po-doc-total-row po-doc-total-row-grand"><span>총 합계금액${DOC_ROUNDING_LABELS[po.rounding || ""] && po.rounding ? ` <small>(${h(DOC_ROUNDING_LABELS[po.rounding])})</small>` : ""}</span><span class="num">${money.format(po.total || 0)}</span></div>
             </div>
           </div>
           <div class="po-doc-closing">${h(closing)}</div>
@@ -7688,6 +7689,8 @@ function renderPurchaseOrderForm() {
           </select>
         </div>
       </div>
+      <div class="field"><label>끝전 처리 <span class="muted" style="font-weight:400">(최종 합계 기준 — 필요할 때만)</span></label>
+        <select name="rounding" data-po-rounding>${Object.entries(DOC_ROUNDING_LABELS).map(([k, l]) => `<option value="${k}" ${(po.rounding || "") === k ? "selected" : ""}>${l}</option>`).join("")}</select></div>
       <div class="field two">
         <div><label>${h(meta.dateLabel)}</label><input name="orderDate" type="date" value="${h(po.orderDate || new Date().toISOString().slice(0, 10))}"></div>
         ${meta.dueLabel
@@ -7732,7 +7735,7 @@ function renderPurchaseOrderForm() {
           <div><input data-po-item-name list="po-material-options" placeholder="${docType === "purchase_order" ? "자재·거래처 상품" : "제품·거래처 상품"} (검색 또는 신규 입력)"></div>
           <div><input data-po-item-code placeholder="상품코드 (카탈로그 매칭 시 자동)"></div>
           <div><input data-po-item-spec placeholder="규격"></div>
-          <div><input data-po-item-qty type="number" min="1" value="1" placeholder="수량"></div>
+          <div><input data-po-item-qty type="number" step="any" value="1" placeholder="수량(차감은 -)"></div>
         </div>
         <div class="field four" style="margin-top:8px">
           <div>
@@ -7741,15 +7744,15 @@ function renderPurchaseOrderForm() {
           </div>
           <div>
             <label class="sub-label">공급가 (개당)</label>
-            <input data-po-item-price type="number" min="0" step="1" placeholder="부가세 제외">
+            <input data-po-item-price type="number" step="1" placeholder="부가세 제외(차감은 -)">
           </div>
           <div>
             <label class="sub-label">세액 (10%)</label>
-            <input data-po-item-vat type="number" min="0" step="1" placeholder="자동 계산">
+            <input data-po-item-vat type="number" step="1" placeholder="자동 계산">
           </div>
           <div>
             <label class="sub-label">합계 (개당)</label>
-            <input data-po-item-gross type="number" min="0" step="1" placeholder="부가세 포함">
+            <input data-po-item-gross type="number" step="1" placeholder="부가세 포함(차감은 -)">
           </div>
         </div>
         <p class="muted" style="margin:6px 0 0;font-size:11px">
@@ -7758,7 +7761,7 @@ function renderPurchaseOrderForm() {
         <button type="button" data-add-po-line-item style="margin-top:8px">품목 추가</button>
       </div>
       <div data-po-line-items-table>${renderPurchaseOrderLineItems(lineItems, priceMode)}</div>
-      <div data-po-summary>${renderPurchaseOrderSummary(lineItems, priceMode)}</div>
+      <div data-po-summary>${renderPurchaseOrderSummary(lineItems, priceMode, po.rounding || "")}</div>
       <div class="field"><label>메모</label><textarea name="note">${h(po.note)}</textarea></div>
       <div class="toolbar">
         <button class="primary" type="submit">${po.id ? "수정 저장" : "발주서 생성"}</button>
@@ -7816,10 +7819,21 @@ function renderPurchaseOrderLineItems(items, priceMode) {
 // 말고 "합계 - 공급가"로 쓸 것 — 반올림 때문에 1원이 어긋나면, 거래처가 준
 // 합계 금액과 우리 문서의 금액이 달라진다.
 function supplyFromGross(gross) {
-  return Math.round(Math.max(0, Number(gross) || 0) / 1.1);
+  return Math.round((Number(gross) || 0) / 1.1);
 }
 
-function renderPurchaseOrderSummary(items, priceMode) {
+// 끝전 처리(서버 DOC_ROUNDINGS·applyDocRounding 과 같은 규칙): 절사는 0 쪽으로, 반올림은 0.5 를 바깥쪽으로.
+const DOC_ROUNDING_LABELS = { "": "그대로", floor10: "1의 자리 절사", round10: "1의 자리 반올림", floor100: "10의 자리 절사",
+  round100: "10의 자리 반올림", floor1000: "100의 자리 절사", round1000: "100의 자리 반올림" };
+function applyDocRounding(total, rounding) {
+  const m = /^(floor|round)(10|100|1000)$/.exec(String(rounding || ""));
+  if (!m) return total;
+  const unit = Number(m[2]);
+  const sign = total < 0 ? -1 : 1;
+  const abs = Math.abs(total);
+  return sign * (m[1] === "floor" ? Math.trunc(abs / unit) : Math.round(abs / unit)) * unit;
+}
+function renderPurchaseOrderSummary(items, priceMode, rounding = "") {
   // 서버 purchaseOrderTotals와 같은 규칙 — 사용자가 입력한 기준 금액이
   // 1원도 틀어지지 않는 방향으로 반올림한다.
   let subtotal, vat, total;
@@ -7832,11 +7846,15 @@ function renderPurchaseOrderSummary(items, priceMode) {
     vat = Math.round(subtotal * 0.1);
     total = subtotal + vat;
   }
+  const rounded = applyDocRounding(total, rounding);
+  const adjust = rounded - total;
+  if (adjust && priceMode === "gross") { subtotal = Math.round(rounded / 1.1); vat = rounded - subtotal; }
   return `
     <div class="line-items-summary">
       <span><b>공급가 합계</b> ${money.format(subtotal)}원</span>
       <span><b>부가세(10%)</b> ${money.format(vat)}원</span>
-      <span><b>최종 합계</b> ${money.format(total)}원</span>
+      ${adjust ? `<span><b>끝전 처리</b> ${adjust > 0 ? "+" : ""}${money.format(adjust)}원 <span class="muted">(${h(DOC_ROUNDING_LABELS[rounding])})</span></span>` : ""}
+      <span><b>최종 합계</b> ${money.format(rounded)}원</span>
     </div>
   `;
 }
@@ -7961,12 +7979,13 @@ function bindPurchaseOrders() {
   const setLineItems = (items) => {
     lineItemsInput.value = JSON.stringify(items);
     lineItemsSlot.innerHTML = renderPurchaseOrderLineItems(items, currentPriceMode());
-    if (summarySlot) summarySlot.innerHTML = renderPurchaseOrderSummary(items, currentPriceMode());
+    if (summarySlot) summarySlot.innerHTML = renderPurchaseOrderSummary(items, currentPriceMode(), form.querySelector("[data-po-rounding]")?.value || "");
     bindPoLineItemRemovers();
   };
   bindPoLineItemRemovers();
   // 금액 기준을 바꾸면 품목 표와 합계의 표시 금액이 달라지므로 다시 그린다.
   priceModeSelect?.addEventListener("change", () => setLineItems(getLineItems()));
+  form.querySelector("[data-po-rounding]")?.addEventListener("change", () => setLineItems(getLineItems()));
   // 수신처를 바꾸면 그 거래처의 기본 금액 기준을 따라간다 — 이후에 다시
   // 수동으로 바꾸는 것은 자유.
   form.querySelector("[name=partnerId]")?.addEventListener("change", (event) => {
@@ -7993,9 +8012,9 @@ function bindPurchaseOrders() {
 
   // 공급가가 비어 있고 합계만 적혀 있으면 합계에서 거꾸로 계산한다.
   const resolveUnitPrice = (fallback) => {
-    if (priceInput && priceInput.value !== "") return Math.round(Math.max(0, Number(priceInput.value) || 0));
+    if (priceInput && priceInput.value !== "") return Math.round(Number(priceInput.value) || 0);
     if (grossInput && grossInput.value !== "") return supplyFromGross(Number(grossInput.value) || 0);
-    return Math.round(Math.max(0, Number(fallback) || 0));
+    return Math.round(Number(fallback) || 0);
   };
 
   if (priceInput && vatInput && grossInput) {
@@ -8005,7 +8024,7 @@ function bindPurchaseOrders() {
         grossInput.value = "";
         return;
       }
-      const supply = Math.round(Math.max(0, Number(priceInput.value) || 0));
+      const supply = Math.round(Number(priceInput.value) || 0);
       const vat = Math.round(supply * 0.1);
       vatInput.value = String(vat);
       grossInput.value = String(supply + vat);
@@ -8016,7 +8035,7 @@ function bindPurchaseOrders() {
         vatInput.value = "";
         return;
       }
-      const gross = Math.round(Math.max(0, Number(grossInput.value) || 0));
+      const gross = Math.round(Number(grossInput.value) || 0);
       const supply = supplyFromGross(gross);
       priceInput.value = String(supply);
       // 세액을 따로 10%로 다시 구하지 않고 차액으로 둔다 — 그래야 거래처가
@@ -8048,12 +8067,12 @@ function bindPurchaseOrders() {
     const name = nameInput.value.trim();
     if (!name) return;
     const material = (state.materials || []).find((m) => m.itemName.trim() === name);
-    const quantity = Math.max(1, Number(qtyInput.value) || 1);
+    const quantity = Number(qtyInput.value) || 1; // 차감(반품·할인)은 음수
     const unitPrice = resolveUnitPrice(material?.basePrice);
     // 포함 단가는 합계 칸에 적힌 값을 그대로 보존한다 — 공급가에서 10%를
     // 다시 붙이면 입력한 포함가와 1원이 어긋날 수 있다.
     const grossUnitPrice = grossInput && grossInput.value !== ""
-      ? Math.round(Math.max(0, Number(grossInput.value) || 0))
+      ? Math.round(Number(grossInput.value) || 0)
       : unitPrice + Math.round(unitPrice * 0.1);
     // 상품코드·소비자정가는 직접 입력이 우선, 비어 있으면 카탈로그 값.
     const itemCode = codeInput.value.trim() || material?.itemCode || "";

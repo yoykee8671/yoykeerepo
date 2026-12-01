@@ -5358,6 +5358,7 @@ function tradeDocSpecFromPurchaseOrder(db, po) {
       : {},
     lineItems: po.lineItems,
     priceMode: po.priceMode || "supply",
+    rounding: po.rounding || "",
     deliveryPlace: po.deliveryPlace,
     subtotal: po.subtotal,
     vat: po.vat,
@@ -6442,14 +6443,15 @@ function sanitizePurchaseOrderLineItems(raw) {
     })() : [];
   return source
     .map((item) => {
-      const quantity = Math.max(0, number(item.quantity));
+      // 차감 줄(반품·할인·상계)은 수량이나 단가를 음수로 적는다(2026-12-01 사용자 요청).
+      const quantity = number(item.quantity);
       // 거래명세서·세금계산서 관례대로 금액은 전부 1원 단위 정수로 저장한다 —
       // 소수점이 섞여 들어와도 여기서 반올림되어 표기·합계에 소수점이 없다.
-      const unitPrice = Math.round(Math.max(0, number(item.unitPrice)));
+      const unitPrice = Math.round(number(item.unitPrice));
       // 부가세 포함 단가는 입력값을 그대로 보존한다 — 공급가에서 10%를 다시
       // 붙여 계산하면 포함가로 입력한 금액과 1원이 어긋날 수 있다. 값이 없는
       // (이 필드가 생기기 전의) 품목만 공급가 기준으로 되살린다.
-      const grossUnitPrice = Math.round(Math.max(0, number(item.grossUnitPrice)))
+      const grossUnitPrice = Math.round(number(item.grossUnitPrice))
         || unitPrice + Math.round(unitPrice * 0.1);
       return {
         id: item.id || id("poline"),
@@ -6472,7 +6474,19 @@ function sanitizePurchaseOrderLineItems(raw) {
 // 공급가 합에서 부가세를 얹고, gross(부가세 포함)는 포함가 합이 곧 총액이라
 // 공급가액을 거꾸로 산출한다 — 어느 쪽이든 사용자가 입력한 기준 금액이
 // 1원도 틀어지지 않는 방향으로 반올림한다.
-export function purchaseOrderTotals(lineItems, priceMode) {
+// 끝전 처리(최종 합계 기준, 문서마다 고름). 절사는 0 쪽으로 버리고(음수도), 반올림은 0.5 를 바깥쪽으로.
+export const DOC_ROUNDINGS = { "": "그대로", floor10: "1의 자리 절사", round10: "1의 자리 반올림", floor100: "10의 자리 절사",
+  round100: "10의 자리 반올림", floor1000: "100의 자리 절사", round1000: "100의 자리 반올림" };
+export function applyDocRounding(total, rounding) {
+  const m = /^(floor|round)(10|100|1000)$/.exec(String(rounding || ""));
+  if (!m) return total;
+  const unit = Number(m[2]);
+  const sign = total < 0 ? -1 : 1;
+  const abs = Math.abs(total);
+  return sign * (m[1] === "floor" ? Math.trunc(abs / unit) : Math.round(abs / unit)) * unit;
+}
+
+export function purchaseOrderTotals(lineItems, priceMode, rounding = "") {
   let totals;
   if (priceMode === "gross") {
     const total = lineItems.reduce(
@@ -6484,8 +6498,18 @@ export function purchaseOrderTotals(lineItems, priceMode) {
     const vat = Math.round(subtotal * 0.1);
     totals = { subtotal, vat, total: subtotal + vat };
   }
+  // 끝전 처리: 포함가 문서는 끝전 처리한 합계에서 공급가·세액을 다시 나누고,
+  // 별도 문서는 공급가·세액은 그대로 두고 합계만 맞춘다(차이는 roundingAdjust).
+  const rounded = applyDocRounding(totals.total, rounding);
+  const roundingAdjust = rounded - totals.total;
+  if (roundingAdjust && priceMode === "gross") {
+    const subtotal = Math.round(rounded / 1.1);
+    totals = { subtotal, vat: rounded - subtotal, total: rounded };
+  } else {
+    totals = { ...totals, total: rounded };
+  }
   allocateLineAmounts(lineItems, priceMode, totals);
-  return totals;
+  return { ...totals, roundingAdjust };
 }
 
 // 줄마다 공급가액·세액·합계를 적는다. 문서 합계가 원본이고, 줄 값은 그것을
@@ -8337,7 +8361,8 @@ function buildTradeDoc(db, body) {
   const priceMode = body.priceMode === "gross" || body.priceMode === "supply"
     ? body.priceMode
     : (partner.priceMode === "gross" ? "gross" : "supply");
-  const { subtotal, vat, total } = purchaseOrderTotals(lineItems, priceMode);
+  const rounding = DOC_ROUNDINGS[body.rounding] ? String(body.rounding || "") : "";
+  const { subtotal, vat, total, roundingAdjust } = purchaseOrderTotals(lineItems, priceMode, rounding);
   const po = {
     id: id("po"),
     docType,
@@ -8356,6 +8381,8 @@ function buildTradeDoc(db, body) {
     subtotal,
     vat,
     total,
+    rounding,
+    roundingAdjust,
     note: String(body.note || "").trim(),
     createdAt: now(),
     updatedAt: now()
@@ -13285,7 +13312,7 @@ async function routeApi(req, res, url) {
     // 금액이 다시 바뀌면 예전 차액 처리(상계·환불)는 기록으로만 두고 차액을 새로 계산한다.
     if (po.diffSettled) { po.diffNotes = [...(po.diffNotes || []), { at: now(), by, action: "reset", amount: -po.diffSettled, memo: "확정 금액이 바뀌어 차액을 다시 계산" }]; po.diffSettled = 0; }
     po.lineItems = lineItems;
-    Object.assign(po, purchaseOrderTotals(po.lineItems, po.priceMode));
+    Object.assign(po, purchaseOrderTotals(po.lineItems, po.priceMode, po.rounding));
     po.confirmedAt = now();
     po.confirmedBy = by;
     po.revisions = [...(po.revisions || []), { at: now(), by, reasonType, reason, beforeTotal: before.total, afterTotal: po.total,
@@ -13384,12 +13411,14 @@ async function routeApi(req, res, url) {
       po.priceMode = body.priceMode;
     }
     if ("lineItems" in body) po.lineItems = sanitizePurchaseOrderLineItems(body.lineItems);
-    // 품목이 바뀌었든 금액 기준만 바뀌었든 합계는 다시 구한다.
-    if ("lineItems" in body || "priceMode" in body) {
-      const totals = purchaseOrderTotals(po.lineItems, po.priceMode);
+    if ("rounding" in body) po.rounding = DOC_ROUNDINGS[body.rounding] ? String(body.rounding || "") : "";
+    // 품목이 바뀌었든 금액 기준·끝전 처리만 바뀌었든 합계는 다시 구한다.
+    if ("lineItems" in body || "priceMode" in body || "rounding" in body) {
+      const totals = purchaseOrderTotals(po.lineItems, po.priceMode, po.rounding);
       po.subtotal = totals.subtotal;
       po.vat = totals.vat;
       po.total = totals.total;
+      po.roundingAdjust = totals.roundingAdjust;
     }
     po.updatedAt = now();
     addAudit(db, actor, "update", "purchaseOrder", po.id, `${po.docNo} ${TRADE_DOC_LABELS[po.docType] || "발주서"} 수정`, before, po);
@@ -15219,8 +15248,9 @@ async function routeApi(req, res, url) {
       if ("dueDate" in body) o.dueDate = dateOnly(body.dueDate) || "";
       if ("deliveryPlace" in body) o.deliveryPlace = sanitizeDeliveryPlace(body.deliveryPlace);
       if ("lineItems" in body) o.lineItems = sanitizePurchaseOrderLineItems(body.lineItems);
+      if ("rounding" in body) o.rounding = DOC_ROUNDINGS[body.rounding] ? String(body.rounding || "") : "";
       if (o.businessUnit && !BUSINESS_UNITS[o.businessUnit]) o.businessUnit = "";
-      const totals = purchaseOrderTotals(o.lineItems || [], o.priceMode || "supply");
+      const totals = purchaseOrderTotals(o.lineItems || [], o.priceMode || "supply", o.rounding);
       Object.assign(o, totals);
       return o;
     };
@@ -15278,7 +15308,7 @@ async function routeApi(req, res, url) {
           || db.partners.find((p) => p.category === "issuer")?.id || "");
         const built = buildTradeDoc(db, {
           docType: "statement", partnerId: o.partnerId, issuerPartnerId, orderDate: o.orderDate,
-          priceMode: o.priceMode, lineItems: o.lineItems, deliveryPlace: o.deliveryPlace,
+          priceMode: o.priceMode, rounding: o.rounding || "", lineItems: o.lineItems, deliveryPlace: o.deliveryPlace,
           note: [o.code, o.memo].filter(Boolean).join(" · ")
         });
         if (built.error) { sendJson(res, 400, { error: built.error }); return; }
