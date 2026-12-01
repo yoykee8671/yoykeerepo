@@ -30,6 +30,7 @@ than assuming a fixed line count -- a cramped fixed box just moves the
 """
 
 import math
+import re
 
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
@@ -91,8 +92,9 @@ LEFT_WRAP = Alignment(horizontal="left", vertical="center", wrap_text=True)
 RIGHT = Alignment(horizontal="right", vertical="center")
 LEFT_TOP = Alignment(horizontal="left", vertical="top", wrap_text=True)
 
-MONEY_FMT = "#,##0;;\"-\""
-QTY_FMT = "#,##0;;\"-\""
+# 양수;음수;0 — 차감 줄(음수)도 -1,000 처럼 보이게(예전엔 음수 칸이 비어 빈칸으로 나왔다).
+MONEY_FMT = "#,##0;-#,##0;\"-\""
+QTY_FMT = "#,##0;-#,##0;\"-\""
 
 # 8-column item table shared by every document:
 # 순번·상품코드·품목명·규격·소비자정가·수량·단가·공급가합계.
@@ -248,7 +250,38 @@ def korean_won_words(amount):
 
 
 def amount_in_words_line(amount):
+    # 차감 문서(합계가 음수)는 "마이너스"를 붙인다.
+    if amount < 0:
+        return f"(일금 마이너스 {korean_won_words(-amount)}원 정)"
     return f"(일금 {korean_won_words(amount)}원 정)"
+
+
+# 끝전 처리(서버 applyDocRounding 과 같은 규칙): 절사는 0 쪽으로, 반올림은 0.5 를 바깥쪽으로.
+ROUNDING_LABELS = {"floor10": "1의 자리 절사", "round10": "1의 자리 반올림", "floor100": "10의 자리 절사",
+                   "round100": "10의 자리 반올림", "floor1000": "100의 자리 절사", "round1000": "100의 자리 반올림"}
+
+
+def _rounding_parts(rounding):
+    m = re.match(r"^(floor|round)(10|100|1000)$", str(rounding or ""))
+    return (m.group(1), int(m.group(2))) if m else (None, 0)
+
+
+def apply_doc_rounding(total, rounding):
+    mode, unit = _rounding_parts(rounding)
+    if not mode:
+        return total
+    sign = -1 if total < 0 else 1
+    q = abs(total) / unit
+    return sign * (int(q) if mode == "floor" else int(math.floor(q + 0.5))) * unit
+
+
+def _rounding_formula(expr, rounding):
+    """엑셀 수식: ROUNDDOWN 은 0 쪽으로 버리고, ROUND 는 0.5 를 바깥쪽으로 — 위 규칙과 같다."""
+    mode, unit = _rounding_parts(rounding)
+    if not mode:
+        return f"={expr}"
+    digits = -len(str(unit)) + 1
+    return f"={'ROUNDDOWN' if mode == 'floor' else 'ROUND'}({expr},{digits})"
 
 
 # ---------------------------------------------------------------------------
@@ -661,9 +694,9 @@ def write_values(ws, doc_type, layout, spec, delivery=()):
         unit_price = gross_price if gross_mode else supply_price
         line_total = _round_half_up(quantity * unit_price)
         shown_sum += line_total
-        max_unit_price = max(max_unit_price, unit_price)
-        max_quantity = max(max_quantity, quantity)
-        max_line_total = max(max_line_total, line_total)
+        max_unit_price = max(max_unit_price, abs(unit_price))
+        max_quantity = max(max_quantity, abs(quantity))
+        max_line_total = max(max_line_total, abs(line_total))
         max_consumer_price = max(max_consumer_price, consumer_price)
 
         ws.cell(row=r, column=1, value=i + 1)
@@ -675,9 +708,10 @@ def write_values(ws, doc_type, layout, spec, delivery=()):
         ws.cell(row=r, column=6, value=quantity)
         ws.cell(row=r, column=7, value=unit_price)
         # line total is a formula, never a stored number, so editing qty/price
-        # in Excel recalculates it live. ROUND keeps it at whole won even if
-        # someone types a fractional qty/price into the workbook later.
-        ws.cell(row=r, column=8, value=f"=ROUND(F{r}*G{r},0)")
+        # in Excel recalculates it live. INT(x+0.5) keeps it at whole won and
+        # rounds .5 up like the server (Math.round) -- Excel ROUND would round
+        # a negative .5 away from zero and differ by 1원 on 차감 lines.
+        ws.cell(row=r, column=8, value=f"=INT(F{r}*G{r}+0.5)")
 
         lines = max(
             _wrapped_line_count(code_val, COLUMN_WIDTHS[1]),
@@ -689,24 +723,30 @@ def write_values(ws, doc_type, layout, spec, delivery=()):
             ws.row_dimensions[r].height = _row_height_for_lines(lines)
 
     sum_range = f"H{layout.table_first_data_row}:H{layout.table_last_data_row}"
+    rounding = spec.get("rounding") or ""
     if gross_mode:
-        # 품목 합이 곧 부가세 포함 총액 -- 공급가액/부가세는 총액에서 역산한다.
-        grand_total = shown_sum
+        # 품목 합이 곧 부가세 포함 총액 -- 공급가액/부가세는 (끝전 처리한) 총액에서 역산한다.
+        grand_total = apply_doc_rounding(shown_sum, rounding)
         subtotal = _round_half_up(grand_total / 1.1)
-        ws.cell(row=layout.total_grand_row, column=7, value=f"=SUM({sum_range})")
+        ws.cell(row=layout.total_grand_row, column=7, value=_rounding_formula(f"SUM({sum_range})", rounding))
         ws.cell(row=layout.total_supply_row, column=7,
-                value=f"=ROUND(G{layout.total_grand_row}/1.1,0)")
+                value=f"=INT(G{layout.total_grand_row}/1.1+0.5)")
         ws.cell(row=layout.total_vat_row, column=7,
                 value=f"=G{layout.total_grand_row}-G{layout.total_supply_row}")
     else:
         subtotal = shown_sum
         vat = _round_half_up(subtotal * 0.1)
-        grand_total = subtotal + vat
+        # 별도 문서: 공급가액·부가세는 그대로, 합계만 끝전 처리한다.
+        grand_total = apply_doc_rounding(subtotal + vat, rounding)
         ws.cell(row=layout.total_supply_row, column=7, value=f"=SUM({sum_range})")
         ws.cell(row=layout.total_vat_row, column=7,
-                value=f"=ROUND(G{layout.total_supply_row}*0.1,0)")
+                value=f"=INT(G{layout.total_supply_row}*0.1+0.5)")
         ws.cell(row=layout.total_grand_row, column=7,
-                value=f"=G{layout.total_supply_row}+G{layout.total_vat_row}")
+                value=_rounding_formula(f"G{layout.total_supply_row}+G{layout.total_vat_row}", rounding))
+    if ROUNDING_LABELS.get(rounding):
+        ws.cell(row=layout.total_grand_row, column=5, value=f"총 합계금액\n({ROUNDING_LABELS[rounding]})")
+        ws.cell(row=layout.total_grand_row, column=5).alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        ws.row_dimensions[layout.total_grand_row].height = max(ws.row_dimensions[layout.total_grand_row].height or 0, 30)
 
     # A formula cell renders as "###..." exactly like a literal number does
     # when its column is too narrow -- widen 단가/공급가합계/소비자정가 (and
@@ -715,7 +755,7 @@ def write_values(ws, doc_type, layout, spec, delivery=()):
     qty_width = _numeric_width_for(max_quantity, COLUMN_WIDTHS[5], padding=1)
     consumer_width = _numeric_width_for(max_consumer_price, COLUMN_WIDTHS[4])
     price_width = _numeric_width_for(max_unit_price, COLUMN_WIDTHS[6])
-    amount_width = _numeric_width_for(max(max_line_total, grand_total), COLUMN_WIDTHS[7])
+    amount_width = _numeric_width_for(max(max_line_total, abs(grand_total)), COLUMN_WIDTHS[7])
     for col_idx, width in ((5, consumer_width), (6, qty_width), (7, price_width), (8, amount_width)):
         letter = get_column_letter(col_idx)
         if width > ws.column_dimensions[letter].width:
