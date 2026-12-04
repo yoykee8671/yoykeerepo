@@ -320,6 +320,7 @@ const PARTNER_CATEGORY_LABELS = { production: "생산업체", sales: "판매납�
 const PARTNER_CATEGORY_LABEL_TO_KEY = Object.fromEntries(
   Object.entries(PARTNER_CATEGORY_LABELS).map(([key, label]) => [label, key])
 );
+export const EVIDENCE_TYPES = { issue: "정발행(세금계산서)", reverse: "역발행(세금계산서)", expense: "지출증빙", etc: "기타" };
 const purchaseOrderStatuses = new Set(["ordered", "in_production", "received", "cancelled"]);
 // 거래처별 지급 시점(발주서에서 지급요청을 만들 때 기한 기본값). 2026-11-25 사용자: 거래처마다 다름.
 export const PAYMENT_TIMINGS = { prepay: "선결제(발주·견적 후 바로)", after_receipt: "입고 후", monthly: "월말 묶음", net60: "납품 후 60일" };
@@ -2376,6 +2377,8 @@ function applyBrandEdit(db, actor, brand, body, summary = "") {
   ]) {
     if (key in body) brand[key] = body[key];
   }
+  // 증빙유형(2026-12-04): 정발행·역발행(세금계산서)·지출증빙·기타, 고르지 않으면 빈칸.
+  if ("evidenceType" in body) brand.evidenceType = EVIDENCE_TYPES[body.evidenceType] ? body.evidenceType : "";
   // 출고 알림: 모드 검사, '자동'을 켠 시각을 남겨 그 뒤 입금완료 건만 자동으로 보낸다.
   for (const [modeKey, sinceKey] of [["shipSmsMode", "shipSmsAutoSince"], ["shipMailMode", "shipMailAutoSince"]]) {
     if (!(modeKey in body)) continue;

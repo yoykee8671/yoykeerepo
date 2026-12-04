@@ -398,6 +398,8 @@ window.addEventListener("message", async (event) => {
       showToast("브랜드 정보가 반영되었습니다.");
       return;
     }
+    // 월 정산 현황에서 연 공급사 설정을 저장한 경우: 목록도 새로(증빙유형 등).
+    if (state.tab === "monthly" && state.monthly) state.monthly.data = null;
     await refreshAndRender();
   }
 });
@@ -979,6 +981,12 @@ function renderAppInner() {
   `;
   app.querySelectorAll("[data-tab]").forEach((button) => {
     button.addEventListener("click", () => {
+      // 거래: 이미 보고 있으면 하위 메뉴를 접고/펼치고, 아니면 들어가며 펼친다.
+      if (button.dataset.tab === "trade") {
+        const open = navOpenSet();
+        if (state.tab === "trade") { if (open.has("trade")) open.delete("trade"); else open.add("trade"); saveNavOpen(); renderApp(); return; }
+        open.add("trade"); saveNavOpen();
+      }
       state.tab = button.dataset.tab;
       state.navKeepClosed = null;
       if (state.tab === "trade") tradeState();
@@ -1029,6 +1037,12 @@ function renderAppInner() {
     button.addEventListener("click", () => {
       const config = TAB_SUBMENUS[button.dataset.subtab];
       if (!config) return;
+      // 다른 화면에 있다가 펼쳐 둔 거래 하위 메뉴를 누른 경우: 그 메뉴로 옮긴다.
+      if (state.tab !== button.dataset.subtab) {
+        state.tab = button.dataset.subtab;
+        if (state.tab === "trade") tradeState();
+        clearEditing();
+      }
       state[config.stateKey].screen = button.dataset.subtabKey;
       // 화면을 옮기면 이전 화면의 일회성 안내(엑셀 업로드 결과 등)는 지운다.
       if (config.stateKey === "procurement" || config.stateKey === "trade") {
@@ -1072,15 +1086,18 @@ const NAV_GROUPS = [
 ];
 const navGroupOf = (tab) => NAV_GROUPS.find((g) => g.children.includes(tab));
 // 펼쳐 둔 대분류는 이 브라우저에 기억한다(편의용).
+// 기본으로 펼쳐 둘 메뉴(2026-12-04 사용자): 결제/구매·거래·자사몰관리. 나머지는 접음.
+// 예전 저장값(navOpen)은 모두 펼친 상태로 남아 있어 새 키(navOpenV2)로 한 번 새로 시작한다.
+const NAV_OPEN_DEFAULT = ["buy", "trade", "mall"];
 function navOpenSet() {
   if (!state.navOpen) {
-    let saved = [];
-    try { saved = JSON.parse(localStorage.getItem("navOpen") || "[]"); } catch {}
-    state.navOpen = new Set(Array.isArray(saved) ? saved : []);
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem("navOpenV2") || "null"); } catch {}
+    state.navOpen = new Set(Array.isArray(saved) ? saved : NAV_OPEN_DEFAULT);
   }
   return state.navOpen;
 }
-function saveNavOpen() { try { localStorage.setItem("navOpen", JSON.stringify([...navOpenSet()])); } catch {} }
+function saveNavOpen() { try { localStorage.setItem("navOpenV2", JSON.stringify([...navOpenSet()])); } catch {} }
 const navFavorites = () => (Array.isArray(state.admin?.navFavorites) ? state.admin.navFavorites : []);
 const navStar = (favKey) => `<span class="nav-star ${navFavorites().includes(favKey) ? "on" : ""}" data-nav-star="${h(favKey)}" title="자주 쓰는 메뉴">${navFavorites().includes(favKey) ? "★" : "☆"}</span>`;
 
@@ -1092,9 +1109,11 @@ function renderNavItems(tabs) {
   const done = new Set();
   const item = (key, label) => {
     const hasSub = Boolean(TAB_SUBMENUS[key]);
+    // 거래는 대분류처럼 펼침 상태를 기억한다(다른 화면에 있어도 하위 메뉴가 보임).
+    const subOpen = key === "trade" ? open.has("trade") : state.tab === key;
     return `
-    <button data-tab="${key}" class="nav-item ${state.tab === key ? "active" : ""}"><span class="nav-label">${label}${key === "productsync" ? renderPsNavDot() : ""}</span>${hasSub ? `<span class="nav-caret">${state.tab === key ? "▾" : "▸"}</span>` : ""}${navStar(key)}</button>
-    ${state.tab === key ? renderTabSubmenu(key) : ""}`;
+    <button data-tab="${key}" class="nav-item ${state.tab === key ? "active" : ""}"><span class="nav-label">${label}${key === "productsync" ? renderPsNavDot() : ""}</span>${hasSub ? `<span class="nav-caret">${subOpen ? "▾" : "▸"}</span>` : ""}${navStar(key)}</button>
+    ${subOpen ? renderTabSubmenu(key) : ""}`;
   };
   // ★ 자주 쓰는 메뉴: 맨 위에 따로. 'tab' 또는 'tab:하위화면'.
   const favs = navFavorites().map((fk) => {
@@ -1124,7 +1143,7 @@ function renderTabSubmenu(tabKey) {
   const config = TAB_SUBMENUS[tabKey];
   if (!config) return "";
   if (tabKey === "trade") tradeState();
-  const current = state[config.stateKey]?.screen;
+  const current = state.tab === tabKey ? state[config.stateKey]?.screen : "";
   return `
     <div class="nav-sub">
       ${config.screens
@@ -3109,6 +3128,13 @@ function brandEntity(b) {
   const dig = (v) => String(v || "").replace(/\D/g, "");
   return (state.partners || []).find((p) => p.id === b.entityPartnerId) || (dig(b.businessNumber) ? (state.partners || []).find((p) => dig(p.businessNumber) === dig(b.businessNumber)) : null) || null;
 }
+// 공급사 증빙유형(서버 EVIDENCE_TYPES 와 같음). 고르지 않으면 빈칸.
+const EVIDENCE_TYPE_LABELS = { issue: "정발행(세금계산서)", reverse: "역발행(세금계산서)", expense: "지출증빙", etc: "기타" };
+const EVIDENCE_TYPE_SHORT = { issue: "정발행", reverse: "역발행", expense: "지출증빙", etc: "기타" };
+function openBrandPopup(brandId) {
+  if (!brandId) return;
+  window.open(`/?brand-popup=1&brand-id=${encodeURIComponent(brandId)}`, `wooofpay-brand-${brandId}`, "width=860,height=940,resizable=yes,scrollbars=yes");
+}
 function renderBrandForm() {
   const b = state.editingBrand || {};
   const ent = brandEntity(b);
@@ -3121,6 +3147,10 @@ function renderBrandForm() {
       <div class="field two">
         <div><label>구분</label><select name="type"><option value="brand" ${(b.type || "brand") === "brand" ? "selected" : ""}>공급사</option><option value="reference" ${b.type === "reference" ? "selected" : ""}>참고시트</option></select></div>
         <div><label>거래 상태</label><select name="isActive"><option value="true" ${b.isActive !== false ? "selected" : ""}>거래중</option><option value="false" ${b.isActive === false ? "selected" : ""}>거래중지(숨김)</option></select></div>
+      </div>
+      <div class="field">
+        <label>증빙유형 <span class="muted" style="font-weight:400">(고르지 않으면 빈칸)</span></label>
+        <select name="evidenceType"><option value="">선택 안 함</option>${Object.entries(EVIDENCE_TYPE_LABELS).map(([k, l]) => `<option value="${k}" ${b.evidenceType === k ? "selected" : ""}>${l}</option>`).join("")}</select>
       </div>
       <div class="field">
         <label>정산유형</label>
@@ -16168,7 +16198,7 @@ function renderMonthly() {
     <section class="panel"><div class="table-wrap"><table class="compact monthly-table" data-unit="원">
       <thead><tr><th>브랜드</th><th data-nounit="1">건수</th><th>매출</th><th>배송비</th><th>회수</th><th>마진</th><th class="center">확인</th><th class="center">발행요청</th><th class="center">정산서 발송</th><th>메모 / 수정요청</th></tr></thead>
       <tbody>${rows.map((r) => `<tr>
-        <td>${r.code ? `<span class="code-tag">${h(r.code)}</span> ` : ""}${h(r.brandName)}<br><span class="muted" style="font-size:11px">${h(/^[a-z_]+$/.test(r.kind || "") ? settlementLabel(r.kind) : (r.kind || ""))}${r.source === "manual" ? " · 직접 입력" : r.source === "sheet-only" ? " · 시트 값만" : ""}</span></td>
+        <td>${r.code ? `<span class="code-tag">${h(r.code)}</span> ` : ""}${state.brands.some((b) => b.id === r.brandId) && can("brands", "view") ? `<a href="#" class="data-link" data-brand-popup="${h(r.brandId)}" title="공급사 설정 열기(여기서 고치면 공급사 설정에 그대로 반영)">${h(r.brandName)}</a>` : h(r.brandName)}<br><span class="muted" style="font-size:11px">${h(/^[a-z_]+$/.test(r.kind || "") ? settlementLabel(r.kind) : (r.kind || ""))}${(() => { const ev = EVIDENCE_TYPE_SHORT[state.brands.find((b) => b.id === r.brandId)?.evidenceType]; return ev ? ` · <b>${h(ev)}</b>` : ""; })()}${r.source === "manual" ? " · 직접 입력" : r.source === "sheet-only" ? " · 시트 값만" : ""}</span></td>
         <td class="num">${r.count || ""}</td>${cell(r, "sales")}${cell(r, "shipping")}${cell(r, "recovered")}${cell(r, "margin")}
         <td class="center">${chk(r, "checked")}</td><td class="center">${chk(r, "invoiceRequested")}</td><td class="center">${chk(r, "sent")}</td>
         <td class="wrap memo-cell">${h(r.memo)}${r.fixRequest ? `<br><span class="danger-text">${h(r.fixRequest)}</span>` : ""}${d.canEdit ? ` <button class="ghost small" data-monthly-open="${h(r.brandId)}">고치기</button>` : ""}</td>
@@ -16189,6 +16219,7 @@ function renderMonthly() {
 function bindMonthly() {
   const ms = monthlyState();
   if (!ms.data && !ms.loading) { loadMonthly().then(renderApp); return; }
+  app.querySelectorAll("[data-brand-popup]").forEach((a) => a.addEventListener("click", (e) => { e.preventDefault(); openBrandPopup(a.dataset.brandPopup); }));
   const reload = async () => { await loadMonthly(); renderApp(); };
   const put = async (brandId, body) => {
     try { await api(`/api/monthly/${ms.month}/${encodeURIComponent(brandId)}`, { method: "PUT", body }); await reload(); } catch (e) { showToast(e.message || "저장하지 못했습니다.", "error"); }
