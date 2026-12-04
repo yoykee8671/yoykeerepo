@@ -844,11 +844,11 @@ function restoreScroll(view) {
 }
 
 // 목록 + 입력칸 2단 화면: 입력칸을 접으면 목록이 화면 전체를 쓴다(1920 모니터에서도 표가 잘리지 않게).
-// 기준정보 화면(거래처·원부자재·납품지·입금계좌·명세서·단가표·브랜드)은 기본 접힘, 입금요청·지급요청처럼
-// 입력이 잦은 화면은 기본 펼침. 수정 중이면 항상 펼친다. 화면별 선택은 이 브라우저에 기억한다.
-const FORM_COLLAPSED_DEFAULT = new Set(["trade|partners", "trade|materials", "trade|deliveryPlaces", "trade|accounts", "trade|orders", "prices|", "brands|", "procurement|partners", "procurement|materials", "procurement|deliveryPlaces", "procurement|orders"]);
+// 모든 화면 기본 접힘(2026-12-07 사용자) — 표가 가로로 다 보이고, '새 …'·수정·복사를 누르면 펼친다.
+// 화면별로 펼쳐 둔 것은 이 브라우저에 기억한다.
 function formPrefs() {
-  if (!state.formPrefs) { try { state.formPrefs = JSON.parse(localStorage.getItem("formCollapsed") || "{}"); } catch { state.formPrefs = {}; } }
+  // 2026-12-07 사용자: 모든 목록은 기본으로 입력칸을 접어 표가 넓게 보이게. 예전 저장값(formCollapsed)은 한 번 새로 시작.
+  if (!state.formPrefs) { try { state.formPrefs = JSON.parse(localStorage.getItem("formCollapsedV2") || "{}"); } catch { state.formPrefs = {}; } }
   return state.formPrefs;
 }
 function enhanceLayouts() {
@@ -859,10 +859,10 @@ function enhanceLayouts() {
     const key = `${view}#${i}`;
     const editing = /수정|복사/.test(side.querySelector(".panel-head h2, h2")?.textContent || "");
     const pref = formPrefs()[key];
-    const collapsed = !editing && (pref ?? FORM_COLLAPSED_DEFAULT.has(view));
+    const collapsed = !editing && (pref ?? true);
     layout.classList.add("layout-collapsible");
     layout.classList.toggle("form-collapsed", collapsed);
-    const set = (v) => { formPrefs()[key] = v; try { localStorage.setItem("formCollapsed", JSON.stringify(formPrefs())); } catch {} };
+    const set = (v) => { formPrefs()[key] = v; try { localStorage.setItem("formCollapsedV2", JSON.stringify(formPrefs())); } catch {} };
     const sideHead = side.querySelector(".panel-head");
     if (sideHead && !editing) {
       const close = document.createElement("button");
@@ -1588,10 +1588,17 @@ function renderReceiptsModal() {
         <button class="small" data-rcv-mode="${h(p.poId)}:date">날짜 바꾸기</button>
         <button class="small" data-rcv-auto="${h(p.poId)}:${p.blockers.includes("자동 입고 꺼짐") ? "on" : "off"}">${p.blockers.includes("자동 입고 꺼짐") ? "자동 입고 켜기" : "자동 입고 끄기"}</button></div>` : ""}
       ${mode === "receive" ? `<form class="form-grid rcv-form" data-rcv-receive="${h(p.poId)}">
-        ${p.lines.map((l) => `<div class="field two"><div><label>${h(l.name)} 실제 수량(${h(l.unit || "단위")})</label><input name="q:${h(l.materialId)}" inputmode="decimal" value="${h(l.qty)}"></div><div></div></div>`).join("")}
-        <div class="field two"><div><label>입고 위치</label><select name="location"><option value="">고르기…</option>${locOpts(p.location?.key || "")}</select></div>
+        ${[...p.lines, ...(p.productLines || [])].map((l) => `<div class="field two"><div><label>${h(l.name)}${l.kind === "product" ? ' <span class="badge muted">완제품</span>' : ""} 실제 수량(${h(l.unit || "단위")})</label><input name="q:${h(l.materialId)}" inputmode="decimal" value="${h(l.qty)}"></div><div></div></div>`).join("")}
+        <div class="field"><label>재고는 어떻게 할까요?</label>
+          <div class="rcv-modes">${Object.entries(d.modes).map(([k, label]) => {
+            const disabled = k === "stock" && !p.lines.length;
+            const hint = { stock: p.productLines?.length ? "원부자재만 넣고, 완제품 줄은 셀메이트 반영 대기로 남김" : "납품지 보관처 재고에 바로 더함", later: "입고만 확인. 대시보드 '재고 반영 대기'에 남김",
+              external_todo: "완제품 등 물류센터 재고 — '재고 반영 대기'에 할 일로 남김", external_done: "이미 셀메이트 등에 넣었음(끝)", none: "재고와 상관없는 입고(끝)" }[k];
+            return `<label class="rcv-mode ${disabled ? "disabled" : ""}"><input type="radio" name="stockMode" value="${k}" ${(k === p.defaultMode) ? "checked" : ""} ${disabled ? "disabled" : ""}> <b>${h(label)}</b><br><span class="muted">${h(hint)}</span></label>`;
+          }).join("")}</div></div>
+        <div class="field two"><div><label>입고 위치 <span class="muted" style="font-weight:400">(생산 재고에 넣을 때)</span></label><select name="location"><option value="">고르기…</option>${locOpts(p.location?.key || "")}</select></div>
           <div><label>입고일</label><input type="date" name="date" value="${h(d.today)}"></div></div>
-        <div class="toolbar"><button class="primary" type="submit">재고에 넣기</button></div></form>` : ""}
+        <div class="toolbar"><button class="primary" type="submit">입고 확인</button></div></form>` : ""}
       ${mode === "date" ? `<form class="toolbar" data-rcv-date="${h(p.poId)}" style="gap:6px"><input type="date" name="expectedDate" value="${h(p.expected)}"><button type="submit">예정일 저장</button></form>` : ""}
     </div>`;
   };
@@ -1599,7 +1606,17 @@ function renderReceiptsModal() {
     <div class="panel-body">
       <p class="muted" style="font-size:12px">기본은 예정일에 자동으로 납품지 재고에 들어갑니다. 수량이 다르거나 일찍·늦게 왔으면 [입고 확인]으로 직접 넣고, 늦어지면 날짜를 바꾸세요.</p>
       ${d.pending.map(item).join("") || `<p class="muted">입고예정인 발주가 없습니다.</p>`}
-      ${d.recent.length ? `<h3 style="margin-top:14px">최근 2주 입고</h3>${d.recent.map((x) => `<div class="rcv-recent"><span>${h(String(x.date).slice(5).replace("-", "/"))} ${h(x.partnerName)} → ${h(x.locationName)} · ${h(x.names.join(", "))}${x.auto ? ` <span class="badge muted">자동</span>` : ""}</span>
+      ${(d.stockPending || []).length ? `<h3 style="margin-top:14px">재고 반영 대기 <span class="count">${d.stockPending.length}건</span></h3>
+        <p class="muted" style="font-size:12px;margin:0 0 6px">입고는 확인했고 재고 반영이 남은 건입니다. 셀메이트에 넣었으면 '반영 완료'를 누르세요.</p>
+        ${d.stockPending.map((x) => `<div class="rcv-item">
+          <p style="margin:0 0 4px"><b>${h(x.partnerName)} · ${h(x.lines.map((l) => `${l.name} ${money.format(l.qty)}${l.unit || ""}`).join(", "))}</b> <span class="badge ${x.pendingMode === "external" ? "warn" : "muted"}">${x.pendingMode === "external" ? "셀메이트 반영 필요" : "나중에 반영"}</span></p>
+          <p class="muted" style="margin:0;font-size:12px">${h(x.docNo)} · 입고 ${h(String(x.date).slice(5).replace("-", "/"))}</p>
+          ${canEdit ? `<div class="toolbar" style="gap:6px;flex-wrap:wrap;margin-top:6px">
+            ${x.canStock ? `<select class="small" data-rcv-stock-loc="${h(x.poId)}">${locOpts(x.location)}</select><button class="small" data-rcv-stock="${h(x.poId)}:stock">생산 재고에 넣기</button>` : ""}
+            <button class="primary small" data-rcv-stock="${h(x.poId)}:external_done">셀메이트 등 반영 완료</button>
+            <button class="small" data-rcv-stock="${h(x.poId)}:none">반영 안 함</button></div>` : ""}
+        </div>`).join("")}` : ""}
+      ${d.recent.length ? `<h3 style="margin-top:14px">최근 2주 입고</h3>${d.recent.map((x) => `<div class="rcv-recent"><span>${h(String(x.date).slice(5).replace("-", "/"))} ${h(x.partnerName)} → ${h(x.locationName)} · ${h(x.names.join(", "))}${x.auto ? ` <span class="badge muted">자동</span>` : ""}${x.stockMode && x.stockMode !== "stock" ? ` <span class="badge muted">${h(d.modes[x.stockMode] || "")}</span>` : ""}</span>
         ${canEdit ? `<button class="small" data-rcv-undo="${h(x.poId)}">되돌리기</button>` : ""}</div>`).join("")}` : ""}
     </div>`, "data-rcv-close");
 }
@@ -1623,7 +1640,16 @@ function bindReceiptsModal() {
     e.preventDefault();
     const f = formObject(e.currentTarget);
     const qtys = Object.fromEntries(Object.entries(f).filter(([k]) => k.startsWith("q:")).map(([k, v]) => [k.slice(2), v]));
-    try { await api(`/api/purchase-orders/${e.currentTarget.dataset.rcvReceive}/receive`, { method: "POST", body: { qtys, location: f.location, date: f.date } }); showToast("재고에 넣었습니다."); reload(); } catch (err) { showToast(err.message, "error"); }
+    try { await api(`/api/purchase-orders/${e.currentTarget.dataset.rcvReceive}/receive`, { method: "POST", body: { qtys, location: f.location, date: f.date, stockMode: f.stockMode } }); showToast(f.stockMode === "stock" ? "입고를 확인하고 재고에 넣었습니다." : ["later", "external_todo"].includes(f.stockMode) ? "입고를 확인했습니다. '재고 반영 대기'에 남겼습니다." : "입고를 확인했습니다."); reload(); } catch (err) { showToast(err.message, "error"); }
+  });
+  on("[data-rcv-stock]", "click", async (e) => {
+    const [id, action] = e.currentTarget.dataset.rcvStock.split(":");
+    const location = app.querySelector(`[data-rcv-stock-loc="${id}"]`)?.value || "";
+    try {
+      await api(`/api/purchase-orders/${id}/receipt-stock`, { method: "POST", body: { action, location } });
+      showToast({ stock: "생산 재고에 넣었습니다.", external_done: "반영 완료로 기록했습니다.", none: "재고 반영 안 함으로 기록했습니다." }[action]);
+      reload();
+    } catch (err) { showToast(err.message, "error"); }
   });
   on("[data-rcv-undo]", "click", async (e) => {
     if (!confirm("이 입고를 되돌릴까요? 재고에서 빠지고, 이 발주서는 자동 입고가 꺼집니다(다시 [입고 확인]으로 넣기).")) return;
@@ -7485,7 +7511,7 @@ function renderPurchaseOrders() {
 // --- 발주서 확정 · 지급요청 연결 ---------------------------------------------------
 const PAY_ST_SHORT = { requested: "요청", confirmed: "확인", awaiting_approval: "허가대기", paid: "지급완료", on_hold: "보류", cancelled: "취소" };
 function poReceiptBadge(po) {
-  if (po.receipt) return `<br><span class="badge ok" style="font-size:11px" title="${h(po.receipt.by)}">입고 ${h(String(po.receipt.date).slice(5).replace("-", "/"))} · ${h(po.receipt.locationName || "")}${po.receipt.auto ? " (자동)" : ""}</span>`;
+  if (po.receipt) return `<br><span class="badge ok" style="font-size:11px" title="${h(po.receipt.by)}">입고 ${h(String(po.receipt.date).slice(5).replace("-", "/"))}${po.receipt.locationName && (po.receipt.moveIds || []).length ? ` · ${h(po.receipt.locationName)}` : ""}${po.receipt.auto ? " (자동)" : ""}</span>${(po.receipt.pendingLines || []).length ? ` <button type="button" class="badge warn" style="font-size:11px;border:none;cursor:pointer" data-open-receipts="${h(po.id)}">${po.receipt.pendingMode === "external" ? "셀메이트 반영 대기" : "재고 반영 대기"}</button>` : ""}`;
   const r = po.receiptPlan;
   if (!r) return "";
   return `<br><button type="button" class="badge ${r.autoOk ? "muted" : "warn"}" style="font-size:11px;border:none;cursor:pointer" data-open-receipts="${h(po.id)}" title="${h(r.basis)}${r.blockers.length ? ` · ${h(r.blockers.join(", "))}` : ""}">입고예정 ${h(r.expected.slice(5).replace("-", "/"))}${r.location ? ` · ${h(r.location)}` : ""}${r.autoOk ? " (자동)" : " — 확인 필요"}</button>`;
