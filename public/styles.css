@@ -3248,3 +3248,7 @@ td:has(> .row-actions), td:has(> div > .row-actions) { white-space: nowrap; }
 summary, .code-tag, .form-unfold, .form-fold, .npb-subtab, .th-sort, .file-button { white-space: nowrap; }
 /* 자동으로 감싼 표: 가로로만 스크롤 */
 .table-scroll-x { overflow-x: auto; max-width: 100%; }
+
+/* 고객CS */
+.cs-item { display: block; padding: 4px 0; }
+.cs-log-body td { border-top: none; padding-top: 0; }

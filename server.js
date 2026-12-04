@@ -48,6 +48,7 @@ import * as imwebSource from "./lib/brand-source-imweb.mjs";
 import * as supplierOrder from "./lib/supplier-order-imweb.mjs";
 import * as prodItems from "./lib/prod-items.mjs";
 import * as poReceipt from "./lib/po-receipt.mjs";
+import * as csMsg from "./lib/cs-messages.mjs";
 import { matchOptions as matchSourceOptions } from "./lib/product-sync.mjs";
 import { setAtPath } from "./lib/sync-merge.mjs";
 
@@ -6237,6 +6238,8 @@ const MENU_REGISTRY = [
   // 공급사 상품 동기화. "실행·반영"은 우프 카페24 상품(재고·가격)을 실제로 바꾸고
   // 신규 상품을 등록한다.
   { key: "productsync", label: "상품동기화", actions: ["view", "apply"] },
+  // 고객CS 문자(주문 품절·출고 지연 안내). 2026-12 대표만 시험 중 — 기본 권한은 아무에게도 주지 않는다.
+  { key: "cs", label: "고객CS", actions: ["view", "send"] },
   // v2 지급요청. 요청은 누구나, 확인·처리완료는 경영지원, 허가는 대표.
   { key: "payments", label: "지급요청", actions: ["view", "create", "edit", "delete", "confirm", "approve", "pay"] },
   // v2 자금: 일일 자금보고·자금 일정(정기 나갈 돈/들어올 돈).
@@ -6269,6 +6272,7 @@ const ACTION_LABELS = {
 function defaultPermissions(role) {
   const all = {};
   for (const menu of MENU_REGISTRY) {
+    if (menu.key === "cs") { all[menu.key] = []; continue; } // 대표만(시험 중)
     if (role === "manager") {
       all[menu.key] = [...menu.actions];
       continue;
@@ -14144,6 +14148,80 @@ async function routeApi(req, res, url) {
 
   // --- v2 입점사 월정산 보드 ----------------------------------------------------
   // 대시보드 '오늘 할 일': 여러 메뉴에 흩어진 대기 건을 권한에 맞게 모은다(이카운트의 미결 현황).
+  // --- 고객CS 문자 ----------------------------------------------------------------
+  if (pathname === "/api/cs" || pathname.startsWith("/api/cs/")) {
+    if (!requirePermission(actor, res, "cs", "view")) return;
+    const who = actor.name || actor.email || "";
+    const cfg = { id: "cs", templates: null, csPhone: "", ...((await erp.get("settings", "cs")) || {}) };
+    const ship = (await erp.get("settings", "shipNotify")) || {};
+    if (pathname === "/api/cs" && method === "GET") {
+      const messages = (await erp.list("csMessages")).sort((a, b) => String(b.at).localeCompare(String(a.at))).slice(0, 200);
+      sendJson(res, 200, { templates: csMsg.templatesOf(cfg.templates), vars: csMsg.CS_VARS, csPhone: cfg.csPhone || "", senderNo: ship.senderNo || 0,
+        messages, canSend: can(actor, "cs", "send") });
+      return;
+    }
+    if (pathname === "/api/cs/order" && method === "GET") {
+      const orderNo = String(url.searchParams.get("orderNo") || "").trim();
+      if (!/^\d{8}-\d{7}$/.test(orderNo)) { sendJson(res, 400, { error: "주문번호를 확인하세요(예: 20261204-0000123)." }); return; }
+      // pay 에 입금요청으로 들어온 주문이면 그 품목을 쓴다(브랜드별로 나뉘어 있으면 합친다).
+      const reqs = db.requests.filter((r) => String(r.orderNo || "").trim() === orderNo && r.status !== "deleted");
+      if (reqs.length) {
+        const parts = reqs.map(csMsg.orderFromRequest);
+        sendJson(res, 200, { order: { ...parts[0], brandName: [...new Set(parts.map((p) => p.brandName))].join(", "),
+          items: parts.flatMap((p) => p.items.map((it) => ({ ...it, brandName: p.brandName }))), paid: parts.every((p) => p.paid) } });
+        return;
+      }
+      try {
+        const o = await withCafe24Token(db, (token) => cafe24.fetchOrderItemsOnly(token, orderNo, { shopNos: cafe24ShopNos(db) }));
+        if (!o) { sendJson(res, 404, { error: "카페24에서 이 주문을 찾지 못했습니다." }); return; }
+        const bySupplier = (sid) => db.brands.find((b) => String(b.cafe24Supplier || "").toUpperCase() === String(sid || "").toUpperCase())?.name || "";
+        sendJson(res, 200, { order: csMsg.orderFromCafe24(o, bySupplier) });
+      } catch (error) {
+        sendJson(res, 502, { error: `카페24 주문을 불러오지 못했습니다: ${error.message}` });
+      }
+      return;
+    }
+    if (pathname === "/api/cs/templates" && method === "PUT") {
+      if (!requirePermission(actor, res, "cs", "send")) return;
+      const body = await readBody(req);
+      const templates = (Array.isArray(body.templates) ? body.templates : []).slice(0, 30)
+        .map((t, i) => ({ id: String(t.id || `t${i}`).slice(0, 40), name: String(t.name || "").trim().slice(0, 40), text: String(t.text || "").slice(0, 1500) }))
+        .filter((t) => t.name && t.text);
+      await erp.put("settings", { ...cfg, templates: templates.length ? templates : null, csPhone: String(body.csPhone ?? cfg.csPhone ?? "").trim().slice(0, 40) });
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+    if (pathname === "/api/cs/send" && method === "POST") {
+      if (!requirePermission(actor, res, "cs", "send")) return;
+      const body = await readBody(req);
+      const phone = csMsg.digitsOnly(body.phone);
+      const content = String(body.content || "").trim();
+      if (!csMsg.isMobile(phone)) { sendJson(res, 400, { error: "휴대폰 번호를 확인하세요(010으로 시작하는 10~11자리)." }); return; }
+      if (!content) { sendJson(res, 400, { error: "보낼 내용을 적으세요." }); return; }
+      const left = csMsg.unfilled(content);
+      if (left.length) { sendJson(res, 400, { error: `채우지 않은 칸이 있습니다: ${left.map((x) => `{${x}}`).join(", ")}` }); return; }
+      if (!ship.senderNo) { sendJson(res, 400, { error: "발신번호가 없습니다. 관리/설정 › 알림 설정에서 문자 발신번호를 고르세요." }); return; }
+      const type = csMsg.smsType(content);
+      const rec = { id: id("csm"), at: now(), by: who, orderNo: String(body.orderNo || "").slice(0, 30), brandName: String(body.brandName || "").slice(0, 100),
+        templateId: String(body.templateId || "").slice(0, 40), templateName: String(body.templateName || "").slice(0, 40), items: (body.items || []).slice(0, 20).map((x) => String(x).slice(0, 120)),
+        phoneMasked: csMsg.maskPhone(phone), content, type, bytes: csMsg.smsBytes(content), ok: false, error: "" };
+      try {
+        await withCafe24Token(db, (token) => cafe24.sendSms(token, { shopNo: 1, senderNo: ship.senderNo, content, recipients: [phone], type, title: type === "LMS" ? "[우프] 주문 안내" : "" }));
+        rec.ok = true;
+      } catch (error) {
+        rec.error = String(error.message || error).slice(0, 300);
+      }
+      await erp.put("csMessages", rec); // 받는 번호는 가린 것만 남긴다
+      addAudit(db, actor, "create", "csMessage", rec.id, `고객CS 문자 ${rec.ok ? "발송" : "실패"} ${rec.orderNo} ${rec.phoneMasked}`, null, null);
+      await writeDb(db);
+      if (!rec.ok) { sendJson(res, 502, { error: `문자를 보내지 못했습니다: ${rec.error}`, message: rec }); return; }
+      sendJson(res, 200, { message: rec });
+      return;
+    }
+    sendJson(res, 404, { error: "지원하지 않는 요청입니다." });
+    return;
+  }
+
   if (pathname === "/api/todo" && method === "GET") {
     const owner = actor.role === "owner";
     const items = [];
