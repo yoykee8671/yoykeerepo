@@ -3238,3 +3238,13 @@ a.data-link { color: var(--blue); text-decoration: underline; text-underline-off
 .rcv-mode:has(input:checked) { border-color: var(--blue); background: #f2f7ff; }
 .rcv-mode.disabled { opacity: .5; cursor: not-allowed; }
 .rcv-mode .muted { font-size: 12px; }
+
+/* 줄바꿈·깨짐 점검(2026-12-04) */
+/* 표 안 작업 버튼(수정·복사·×…)은 한 줄로 — 넘치면 표가 가로로 스크롤된다 */
+.row-actions, table.compact.brands-table .row-actions { flex-wrap: nowrap; }
+.row-actions > * { flex: none; }
+td:has(> .row-actions), td:has(> div > .row-actions) { white-space: nowrap; }
+/* 짧은 이름표·버튼은 글자가 꺾이지 않게 */
+summary, .code-tag, .form-unfold, .form-fold, .npb-subtab, .th-sort, .file-button { white-space: nowrap; }
+/* 자동으로 감싼 표: 가로로만 스크롤 */
+.table-scroll-x { overflow-x: auto; max-width: 100%; }
