@@ -44,4 +44,22 @@ const moves = r.receiptMoves(po, plan, { date: "2026-11-29", qtys: { m1: 340 }, 
 assert.deepEqual(moves.map((m) => [m.materialId, m.location, m.type, m.qty]), [["m1", "serim", "in", 340]]);
 assert.match(moves[0].memo, /자동/);
 
+// 완제품 줄: 생산 재고 줄과 따로. 완제품만 있는 발주서는 기본이 '셀메이트 반영 필요', 위치 몰라도 막지 않음.
+const mats2 = [...materials, { id: "p1", code: "V-0001", itemName: "인형", itemKind: "vendorProduct", leadTimeDays: 2 }];
+const poP = { ...po, id: "po2", lineItems: [{ materialId: "p1", itemName: "인형", quantity: 50 }], deliveryPlace: { name: "물류센터" } };
+const planP = r.receiptPlan(poP, { ...ctx([{ poId: "po2", status: "paid", paidAt: "2026-11-26" }]), materials: mats2 }, "2026-11-30");
+assert.equal(planP.lines.length, 0);
+assert.equal(planP.productLines.length, 1);
+assert.equal(planP.defaultMode, "external_todo");
+assert.ok(!planP.blockers.includes("입고 위치를 모름"));
+// 재고 처리 방법별로 남는 할 일
+const sl = [{ materialId: "m1" }], pl = [{ materialId: "p1", kind: "product" }];
+assert.deepEqual(r.pendingAfterReceipt("stock", [], pl), { pendingMode: "external", pendingLines: pl });
+assert.deepEqual(r.pendingAfterReceipt("stock", [], []), { pendingMode: "", pendingLines: [] });
+assert.equal(r.pendingAfterReceipt("later", sl, pl).pendingLines.length, 2);
+assert.equal(r.pendingAfterReceipt("external_todo", sl, []).pendingMode, "external");
+assert.equal(r.pendingAfterReceipt("external_done", sl, pl).pendingLines.length, 0);
+
+assert.ok(r.receiptPlan(po, ctx([{ poId: "po1", status: "paid", paidAt: "2026-09-01" }]), "2026-11-30").blockers.some((b) => b.includes("30일")));
+
 console.log("po_receipt_verify OK");

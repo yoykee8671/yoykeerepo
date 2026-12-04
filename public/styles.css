@@ -3232,3 +3232,9 @@ button.th-sort.on { color: var(--blue); }
 
 /* 데이터 링크(다른 화면·설정으로 이동) */
 a.data-link { color: var(--blue); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+/* 입고 확인: 재고 처리 방법 고르기 */
+.rcv-modes { display: grid; gap: 6px; }
+.rcv-mode { display: block; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; cursor: pointer; }
+.rcv-mode:has(input:checked) { border-color: var(--blue); background: #f2f7ff; }
+.rcv-mode.disabled { opacity: .5; cursor: not-allowed; }
+.rcv-mode .muted { font-size: 12px; }

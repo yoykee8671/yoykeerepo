@@ -6801,21 +6801,32 @@ async function receiptCtx(db) {
     locations: stockLocationsOf(db), payments: await erp.list("payments").catch(() => []) };
 }
 // 발주서 입고: 재고(+) 기록을 쓰고 발주서를 입고완료로.
-async function receivePurchaseOrder(db, po, plan, { date, location, qtys, by, auto }) {
-  const moves = poReceipt.receiptMoves(po, plan, { date, location, qtys, by, auto });
-  if (!moves.length) throw new Error("재고에 넣을 줄이 없습니다(입고 위치·수량 확인).");
+// stockMode: stock(생산 재고에 넣기) · later(확인만) · external_todo(셀메이트 반영 필요) · external_done(이미 반영) · none(반영 안 함)
+async function receivePurchaseOrder(db, po, plan, { date, location, qtys = {}, by, auto, stockMode = "stock" }) {
+  const mode = poReceipt.STOCK_MODES[stockMode] ? stockMode : "stock";
+  const withQty = (l) => ({ ...l, qty: Math.round(Number(qtys[l.materialId] ?? l.qty) * 1000) / 1000 });
+  const stockLines = plan.lines.map(withQty);
+  const prodLines = (plan.productLines || []).map(withQty);
+  let moves = [];
+  if (mode === "stock" && stockLines.length) {
+    moves = poReceipt.receiptMoves(po, { ...plan, lines: stockLines }, { date, location, by, auto });
+    if (!moves.length) throw new Error("재고에 넣을 줄이 없습니다(입고 위치·수량 확인).");
+  }
   const ids = [];
   for (const m of moves) {
     const rec = { ...m, id: id("mv"), createdAt: now() };
     await erp.put("stockMoves", rec);
     ids.push(rec.id);
   }
-  const loc = stockLocationsOf(db).find((l) => l.key === moves[0].location);
+  const loc = stockLocationsOf(db).find((l) => l.key === (moves[0]?.location || location));
+  const { pendingMode, pendingLines } = poReceipt.pendingAfterReceipt(mode, mode === "stock" ? [] : stockLines, prodLines);
   po.status = "received";
-  po.receipt = { at: now(), date, by, auto: Boolean(auto), location: moves[0].location, locationName: loc?.name || "", moveIds: ids,
-    lines: moves.map((m) => ({ materialId: m.materialId, qty: m.qty })) };
+  po.receipt = { at: now(), date, by, auto: Boolean(auto), stockMode: mode, location: moves[0]?.location || location || "", locationName: loc?.name || "", moveIds: ids,
+    lines: [...stockLines, ...prodLines].map((l) => ({ materialId: l.materialId, qty: l.qty, kind: l.kind || "material" })),
+    pendingMode, pendingLines: pendingLines.map((l) => ({ materialId: l.materialId, name: l.name, qty: l.qty, unit: l.unit, kind: l.kind || "material" })) };
   po.updatedAt = now();
-  addAudit(db, { id: "system", name: by || "자동" }, "update", "purchaseOrder", po.id, `${po.docNo} ${auto ? "자동 " : ""}입고 — ${loc?.name || ""} ${moves.length}줄`, null, po.receipt);
+  addAudit(db, { id: "system", name: by || "자동" }, "update", "purchaseOrder", po.id,
+    `${po.docNo} ${auto ? "자동 " : ""}입고 — ${poReceipt.STOCK_MODES[mode]}${loc && moves.length ? ` (${loc.name} ${moves.length}줄)` : ""}${pendingLines.length ? ` · 재고 반영 대기 ${pendingLines.length}줄` : ""}`, null, po.receipt);
 }
 // 예정일이 된 발주서를 자동 입고(운영에서 30분마다).
 async function poReceiptTick() {
@@ -6827,7 +6838,7 @@ async function poReceiptTick() {
     for (const po of db.purchaseOrders || []) {
       const plan = poReceipt.receiptPlan(po, ctx, today);
       if (!plan || !plan.autoOk || plan.expected > today) continue;
-      await receivePurchaseOrder(db, po, plan, { date: plan.expected, location: plan.location.key, by: "자동", auto: true });
+      await receivePurchaseOrder(db, po, plan, { date: plan.expected, location: plan.location?.key || "", by: "자동", auto: true, stockMode: plan.defaultMode });
       done += 1;
     }
     if (done) await writeDb(db);
@@ -13261,10 +13272,16 @@ async function routeApi(req, res, url) {
       .map((po) => ({ poId: po.id, docNo: po.docNo, partnerName: db.partners.find((p) => p.id === po.partnerId)?.name || "", ...po.receipt,
         names: (po.receipt.lines || []).map((l) => `${db.materials.find((m) => m.id === l.materialId)?.itemName || ""} ${l.qty}`) }))
       .sort((a, b) => String(b.date).localeCompare(String(a.date)));
-    sendJson(res, 200, { pending, recent, locations: ctx.locations, today });
+    // 입고는 했지만 재고 반영이 남은 것(확인만 / 셀메이트 반영 필요).
+    const stockPending = (db.purchaseOrders || []).filter((po) => po.receipt?.pendingLines?.length)
+      .map((po) => ({ poId: po.id, docNo: po.docNo, partnerName: db.partners.find((p) => p.id === po.partnerId)?.name || "", date: po.receipt.date,
+        pendingMode: po.receipt.pendingMode, lines: po.receipt.pendingLines, location: po.receipt.location || "",
+        canStock: po.receipt.pendingLines.some((l) => l.kind !== "product") }))
+      .sort((a, b) => String(a.date).localeCompare(String(b.date)));
+    sendJson(res, 200, { pending, recent, stockPending, locations: ctx.locations, modes: poReceipt.STOCK_MODES, today });
     return;
   }
-  const poReceiveMatch = pathname.match(/^\/api\/purchase-orders\/([^/]+)\/(receive|receive-undo|receipt-plan)$/);
+  const poReceiveMatch = pathname.match(/^\/api\/purchase-orders\/([^/]+)\/(receive|receive-undo|receipt-plan|receipt-stock)$/);
   if (poReceiveMatch && method === "POST") {
     if (!can(actor, "procurement", "edit") && !can(actor, "stock", "edit")) { sendJson(res, 403, { error: "입고를 처리할 권한이 없습니다." }); return; }
     const po = db.purchaseOrders.find((x) => x.id === poReceiveMatch[1]);
@@ -13276,6 +13293,32 @@ async function routeApi(req, res, url) {
       if ("autoReceive" in body) po.autoReceive = body.autoReceive !== false;
       po.updatedAt = now();
       addAudit(db, actor, "update", "purchaseOrder", po.id, `${po.docNo} 입고 예정 변경${po.expectedDate ? ` ${po.expectedDate}` : ""}${po.autoReceive === false ? " · 자동 입고 끔" : ""}`, null, null);
+      await writeDb(db);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+    // 재고 반영 대기 마무리: stock(생산 재고에 넣기) · external_done(셀메이트 등 반영 완료) · none(반영 안 함)
+    if (poReceiveMatch[2] === "receipt-stock") {
+      const r = po.receipt;
+      if (!r?.pendingLines?.length) { sendJson(res, 400, { error: "재고 반영 대기인 줄이 없습니다." }); return; }
+      const action = ["stock", "external_done", "none"].includes(body.action) ? body.action : "";
+      if (!action) { sendJson(res, 400, { error: "처리 방법을 고르세요." }); return; }
+      let left = [];
+      if (action === "stock") {
+        const location = String(body.location || r.location || "");
+        if (!stockLocationsOf(db).some((l) => l.key === location)) { sendJson(res, 400, { error: "넣을 보관처를 고르세요." }); return; }
+        const mats = r.pendingLines.filter((l) => l.kind !== "product");
+        left = r.pendingLines.filter((l) => l.kind === "product"); // 완제품은 생산 재고에 넣지 않는다 — 셀메이트 몫으로 남김
+        const moves = poReceipt.receiptMoves(po, { lines: mats, partnerName: "" }, { date: kstToday(), location, by });
+        for (const m of moves) { const rec = { ...m, id: id("mv"), createdAt: now() }; await erp.put("stockMoves", rec); r.moveIds = [...(r.moveIds || []), rec.id]; }
+        r.location = location;
+        r.locationName = stockLocationsOf(db).find((l) => l.key === location)?.name || "";
+      }
+      r.stockHistory = [...(r.stockHistory || []), { at: now(), by, action, lines: r.pendingLines.length - left.length }].slice(-20);
+      r.pendingLines = left;
+      r.pendingMode = left.length ? "external" : "";
+      po.updatedAt = now();
+      addAudit(db, actor, "update", "purchaseOrder", po.id, `${po.docNo} 재고 반영 — ${{ stock: "생산 재고에 넣음", external_done: "셀메이트 등 반영 완료", none: "반영 안 함" }[action]}`, null, null);
       await writeDb(db);
       sendJson(res, 200, { ok: true });
       return;
@@ -13299,12 +13342,14 @@ async function routeApi(req, res, url) {
     const ctx = await receiptCtx(db);
     const plan = poReceipt.receiptPlan(po, ctx, kstToday());
     if (!plan) { sendJson(res, 400, { error: "입고할 자재 줄이 없거나 이미 입고됐습니다." }); return; }
+    const stockMode = poReceipt.STOCK_MODES[body.stockMode] ? body.stockMode : plan.defaultMode;
     const location = String(body.location || plan.location?.key || "");
-    if (!ctx.locations.some((l) => l.key === location)) { sendJson(res, 400, { error: "입고 위치(보관처)를 고르세요." }); return; }
+    if (stockMode === "stock" && !ctx.locations.some((l) => l.key === location)) { sendJson(res, 400, { error: "입고 위치(보관처)를 고르세요." }); return; }
+    if (stockMode === "stock" && !plan.lines.length) { sendJson(res, 400, { error: "완제품은 생산 재고에 넣지 않습니다. 셀메이트 반영으로 고르세요." }); return; }
     const qtys = {};
     for (const [mid, q] of Object.entries(body.qtys || {})) qtys[mid] = Math.max(0, Number(String(q).replace(/,/g, "")) || 0);
     try {
-      await receivePurchaseOrder(db, po, plan, { date: dateOnly(body.date) || kstToday(), location, qtys, by, auto: false });
+      await receivePurchaseOrder(db, po, plan, { date: dateOnly(body.date) || kstToday(), location, qtys, by, auto: false, stockMode });
     } catch (error) { sendJson(res, 400, { error: error.message }); return; }
     await writeDb(db);
     sendJson(res, 200, { ok: true, receipt: po.receipt });
@@ -14123,6 +14168,7 @@ async function routeApi(req, res, url) {
       const soon = poReceipt.addDays(today, 7);
       const plans = (db.purchaseOrders || []).map((po) => poReceipt.receiptPlan(po, ctx, today)).filter((p) => p && (p.expected <= soon || p.blockers.length));
       push("receipts", "입고예정 발주", plans, null, { tab: "dashboard", modal: "receipts" }, plans.some((p) => p.overdue) ? "warn" : "");
+      push("stockPending", "재고 반영 대기(입고 후)", (db.purchaseOrders || []).filter((po) => po.receipt?.pendingLines?.length), null, { tab: "dashboard", modal: "receipts" });
     }
     if (owner || can(actor, "sales", "view")) {
       const so = await erp.list("salesOrders").catch(() => []);

@@ -844,11 +844,11 @@ function restoreScroll(view) {
 }
 
 // 목록 + 입력칸 2단 화면: 입력칸을 접으면 목록이 화면 전체를 쓴다(1920 모니터에서도 표가 잘리지 않게).
-// 기준정보 화면(거래처·원부자재·납품지·입금계좌·명세서·단가표·브랜드)은 기본 접힘, 입금요청·지급요청처럼
-// 입력이 잦은 화면은 기본 펼침. 수정 중이면 항상 펼친다. 화면별 선택은 이 브라우저에 기억한다.
-const FORM_COLLAPSED_DEFAULT = new Set(["trade|partners", "trade|materials", "trade|deliveryPlaces", "trade|accounts", "trade|orders", "prices|", "brands|", "procurement|partners", "procurement|materials", "procurement|deliveryPlaces", "procurement|orders"]);
+// 모든 화면 기본 접힘(2026-12-07 사용자) — 표가 가로로 다 보이고, '새 …'·수정·복사를 누르면 펼친다.
+// 화면별로 펼쳐 둔 것은 이 브라우저에 기억한다.
 function formPrefs() {
-  if (!state.formPrefs) { try { state.formPrefs = JSON.parse(localStorage.getItem("formCollapsed") || "{}"); } catch { state.formPrefs = {}; } }
+  // 2026-12-07 사용자: 모든 목록은 기본으로 입력칸을 접어 표가 넓게 보이게. 예전 저장값(formCollapsed)은 한 번 새로 시작.
+  if (!state.formPrefs) { try { state.formPrefs = JSON.parse(localStorage.getItem("formCollapsedV2") || "{}"); } catch { state.formPrefs = {}; } }
   return state.formPrefs;
 }
 function enhanceLayouts() {
@@ -859,10 +859,10 @@ function enhanceLayouts() {
     const key = `${view}#${i}`;
     const editing = /수정|복사/.test(side.querySelector(".panel-head h2, h2")?.textContent || "");
     const pref = formPrefs()[key];
-    const collapsed = !editing && (pref ?? FORM_COLLAPSED_DEFAULT.has(view));
+    const collapsed = !editing && (pref ?? true);
     layout.classList.add("layout-collapsible");
     layout.classList.toggle("form-collapsed", collapsed);
-    const set = (v) => { formPrefs()[key] = v; try { localStorage.setItem("formCollapsed", JSON.stringify(formPrefs())); } catch {} };
+    const set = (v) => { formPrefs()[key] = v; try { localStorage.setItem("formCollapsedV2", JSON.stringify(formPrefs())); } catch {} };
     const sideHead = side.querySelector(".panel-head");
     if (sideHead && !editing) {
       const close = document.createElement("button");
@@ -1588,10 +1588,17 @@ function renderReceiptsModal() {
         <button class="small" data-rcv-mode="${h(p.poId)}:date">날짜 바꾸기</button>
         <button class="small" data-rcv-auto="${h(p.poId)}:${p.blockers.includes("자동 입고 꺼짐") ? "on" : "off"}">${p.blockers.includes("자동 입고 꺼짐") ? "자동 입고 켜기" : "자동 입고 끄기"}</button></div>` : ""}
       ${mode === "receive" ? `<form class="form-grid rcv-form" data-rcv-receive="${h(p.poId)}">
-        ${p.lines.map((l) => `<div class="field two"><div><label>${h(l.name)} 실제 수량(${h(l.unit || "단위")})</label><input name="q:${h(l.materialId)}" inputmode="decimal" value="${h(l.qty)}"></div><div></div></div>`).join("")}
-        <div class="field two"><div><label>입고 위치</label><select name="location"><option value="">고르기…</option>${locOpts(p.location?.key || "")}</select></div>
+        ${[...p.lines, ...(p.productLines || [])].map((l) => `<div class="field two"><div><label>${h(l.name)}${l.kind === "product" ? ' <span class="badge muted">완제품</span>' : ""} 실제 수량(${h(l.unit || "단위")})</label><input name="q:${h(l.materialId)}" inputmode="decimal" value="${h(l.qty)}"></div><div></div></div>`).join("")}
+        <div class="field"><label>재고는 어떻게 할까요?</label>
+          <div class="rcv-modes">${Object.entries(d.modes).map(([k, label]) => {
+            const disabled = k === "stock" && !p.lines.length;
+            const hint = { stock: p.productLines?.length ? "원부자재만 넣고, 완제품 줄은 셀메이트 반영 대기로 남김" : "납품지 보관처 재고에 바로 더함", later: "입고만 확인. 대시보드 '재고 반영 대기'에 남김",
+              external_todo: "완제품 등 물류센터 재고 — '재고 반영 대기'에 할 일로 남김", external_done: "이미 셀메이트 등에 넣었음(끝)", none: "재고와 상관없는 입고(끝)" }[k];
+            return `<label class="rcv-mode ${disabled ? "disabled" : ""}"><input type="radio" name="stockMode" value="${k}" ${(k === p.defaultMode) ? "checked" : ""} ${disabled ? "disabled" : ""}> <b>${h(label)}</b><br><span class="muted">${h(hint)}</span></label>`;
+          }).join("")}</div></div>
+        <div class="field two"><div><label>입고 위치 <span class="muted" style="font-weight:400">(생산 재고에 넣을 때)</span></label><select name="location"><option value="">고르기…</option>${locOpts(p.location?.key || "")}</select></div>
           <div><label>입고일</label><input type="date" name="date" value="${h(d.today)}"></div></div>
-        <div class="toolbar"><button class="primary" type="submit">재고에 넣기</button></div></form>` : ""}
+        <div class="toolbar"><button class="primary" type="submit">입고 확인</button></div></form>` : ""}
       ${mode === "date" ? `<form class="toolbar" data-rcv-date="${h(p.poId)}" style="gap:6px"><input type="date" name="expectedDate" value="${h(p.expected)}"><button type="submit">예정일 저장</button></form>` : ""}
     </div>`;
   };
@@ -1599,7 +1606,17 @@ function renderReceiptsModal() {
     <div class="panel-body">
       <p class="muted" style="font-size:12px">기본은 예정일에 자동으로 납품지 재고에 들어갑니다. 수량이 다르거나 일찍·늦게 왔으면 [입고 확인]으로 직접 넣고, 늦어지면 날짜를 바꾸세요.</p>
       ${d.pending.map(item).join("") || `<p class="muted">입고예정인 발주가 없습니다.</p>`}
-      ${d.recent.length ? `<h3 style="margin-top:14px">최근 2주 입고</h3>${d.recent.map((x) => `<div class="rcv-recent"><span>${h(String(x.date).slice(5).replace("-", "/"))} ${h(x.partnerName)} → ${h(x.locationName)} · ${h(x.names.join(", "))}${x.auto ? ` <span class="badge muted">자동</span>` : ""}</span>
+      ${(d.stockPending || []).length ? `<h3 style="margin-top:14px">재고 반영 대기 <span class="count">${d.stockPending.length}건</span></h3>
+        <p class="muted" style="font-size:12px;margin:0 0 6px">입고는 확인했고 재고 반영이 남은 건입니다. 셀메이트에 넣었으면 '반영 완료'를 누르세요.</p>
+        ${d.stockPending.map((x) => `<div class="rcv-item">
+          <p style="margin:0 0 4px"><b>${h(x.partnerName)} · ${h(x.lines.map((l) => `${l.name} ${money.format(l.qty)}${l.unit || ""}`).join(", "))}</b> <span class="badge ${x.pendingMode === "external" ? "warn" : "muted"}">${x.pendingMode === "external" ? "셀메이트 반영 필요" : "나중에 반영"}</span></p>
+          <p class="muted" style="margin:0;font-size:12px">${h(x.docNo)} · 입고 ${h(String(x.date).slice(5).replace("-", "/"))}</p>
+          ${canEdit ? `<div class="toolbar" style="gap:6px;flex-wrap:wrap;margin-top:6px">
+            ${x.canStock ? `<select class="small" data-rcv-stock-loc="${h(x.poId)}">${locOpts(x.location)}</select><button class="small" data-rcv-stock="${h(x.poId)}:stock">생산 재고에 넣기</button>` : ""}
+            <button class="primary small" data-rcv-stock="${h(x.poId)}:external_done">셀메이트 등 반영 완료</button>
+            <button class="small" data-rcv-stock="${h(x.poId)}:none">반영 안 함</button></div>` : ""}
+        </div>`).join("")}` : ""}
+      ${d.recent.length ? `<h3 style="margin-top:14px">최근 2주 입고</h3>${d.recent.map((x) => `<div class="rcv-recent"><span>${h(String(x.date).slice(5).replace("-", "/"))} ${h(x.partnerName)} → ${h(x.locationName)} · ${h(x.names.join(", "))}${x.auto ? ` <span class="badge muted">자동</span>` : ""}${x.stockMode && x.stockMode !== "stock" ? ` <span class="badge muted">${h(d.modes[x.stockMode] || "")}</span>` : ""}</span>
         ${canEdit ? `<button class="small" data-rcv-undo="${h(x.poId)}">되돌리기</button>` : ""}</div>`).join("")}` : ""}
     </div>`, "data-rcv-close");
 }
@@ -1623,7 +1640,16 @@ function bindReceiptsModal() {
     e.preventDefault();
     const f = formObject(e.currentTarget);
     const qtys = Object.fromEntries(Object.entries(f).filter(([k]) => k.startsWith("q:")).map(([k, v]) => [k.slice(2), v]));
-    try { await api(`/api/purchase-orders/${e.currentTarget.dataset.rcvReceive}/receive`, { method: "POST", body: { qtys, location: f.location, date: f.date } }); showToast("재고에 넣었습니다."); reload(); } catch (err) { showToast(err.message, "error"); }
+    try { await api(`/api/purchase-orders/${e.currentTarget.dataset.rcvReceive}/receive`, { method: "POST", body: { qtys, location: f.location, date: f.date, stockMode: f.stockMode } }); showToast(f.stockMode === "stock" ? "입고를 확인하고 재고에 넣었습니다." : ["later", "external_todo"].includes(f.stockMode) ? "입고를 확인했습니다. '재고 반영 대기'에 남겼습니다." : "입고를 확인했습니다."); reload(); } catch (err) { showToast(err.message, "error"); }
+  });
+  on("[data-rcv-stock]", "click", async (e) => {
+    const [id, action] = e.currentTarget.dataset.rcvStock.split(":");
+    const location = app.querySelector(`[data-rcv-stock-loc="${id}"]`)?.value || "";
+    try {
+      await api(`/api/purchase-orders/${id}/receipt-stock`, { method: "POST", body: { action, location } });
+      showToast({ stock: "생산 재고에 넣었습니다.", external_done: "반영 완료로 기록했습니다.", none: "재고 반영 안 함으로 기록했습니다." }[action]);
+      reload();
+    } catch (err) { showToast(err.message, "error"); }
   });
   on("[data-rcv-undo]", "click", async (e) => {
     if (!confirm("이 입고를 되돌릴까요? 재고에서 빠지고, 이 발주서는 자동 입고가 꺼집니다(다시 [입고 확인]으로 넣기).")) return;
@@ -7485,7 +7511,7 @@ function renderPurchaseOrders() {
 // --- 발주서 확정 · 지급요청 연결 ---------------------------------------------------
 const PAY_ST_SHORT = { requested: "요청", confirmed: "확인", awaiting_approval: "허가대기", paid: "지급완료", on_hold: "보류", cancelled: "취소" };
 function poReceiptBadge(po) {
-  if (po.receipt) return `<br><span class="badge ok" style="font-size:11px" title="${h(po.receipt.by)}">입고 ${h(String(po.receipt.date).slice(5).replace("-", "/"))} · ${h(po.receipt.locationName || "")}${po.receipt.auto ? " (자동)" : ""}</span>`;
+  if (po.receipt) return `<br><span class="badge ok" style="font-size:11px" title="${h(po.receipt.by)}">입고 ${h(String(po.receipt.date).slice(5).replace("-", "/"))}${po.receipt.locationName && (po.receipt.moveIds || []).length ? ` · ${h(po.receipt.locationName)}` : ""}${po.receipt.auto ? " (자동)" : ""}</span>${(po.receipt.pendingLines || []).length ? ` <button type="button" class="badge warn" style="font-size:11px;border:none;cursor:pointer" data-open-receipts="${h(po.id)}">${po.receipt.pendingMode === "external" ? "셀메이트 반영 대기" : "재고 반영 대기"}</button>` : ""}`;
   const r = po.receiptPlan;
   if (!r) return "";
   return `<br><button type="button" class="badge ${r.autoOk ? "muted" : "warn"}" style="font-size:11px;border:none;cursor:pointer" data-open-receipts="${h(po.id)}" title="${h(r.basis)}${r.blockers.length ? ` · ${h(r.blockers.join(", "))}` : ""}">입고예정 ${h(r.expected.slice(5).replace("-", "/"))}${r.location ? ` · ${h(r.location)}` : ""}${r.autoOk ? " (자동)" : " — 확인 필요"}</button>`;
@@ -16344,6 +16370,14 @@ async function loadMonthly() {
 
 const MONTHLY_FIELD_LABEL = { sales: "매출", shipping: "배송비", recovered: "회수", margin: "마진" };
 
+// 월 정산 현황 일괄 처리: 고른 곳에 적용할 액션.
+const MONTHLY_ACTIONS = [["checked:1", "확인 체크"], ["checked:0", "확인 해제"], ["invoiceRequested:1", "발행요청 체크"], ["invoiceRequested:0", "발행요청 해제"],
+  ["sent:1", "정산서 발송 체크"], ["sent:0", "정산서 발송 해제"]];
+function monthlyPicked() {
+  const ms = monthlyState();
+  if (!(ms.picked instanceof Set) || ms.pickedMonth !== ms.month) { ms.picked = new Set(); ms.pickedMonth = ms.month; }
+  return ms.picked;
+}
 function renderMonthly() {
   const ms = monthlyState();
   const head = pageHead("월 정산 현황", "입점 브랜드마다 이번 달 매출·배송비·채권 회수·마진을 보고, 확인 → 계산서 발행요청 → 정산서 발송을 체크합니다. 숫자는 입금요청에서 계산하고, 입금요청이 없는 위탁 브랜드는 직접 적습니다.");
@@ -16372,14 +16406,16 @@ function renderMonthly() {
       <div class="sales-step"><span>확인 / 정산서 발송</span><strong>${t.checked || 0} / ${t.sent || 0} <span class="muted" style="font-size:12px">(${d.rows.length}곳)</span></strong></div>
       ${t.diffs ? `<div class="sales-step"><span>시트와 다름</span><strong class="danger-text">${t.diffs}곳</strong></div>` : ""}
     </section>
-    <section class="panel"><div class="table-wrap"><table class="compact monthly-table" data-unit="원">
-      <thead><tr><th>브랜드</th><th data-nounit="1">건수</th><th>매출</th><th>배송비</th><th>회수</th><th>마진</th>${[["checked", "확인"], ["invoiceRequested", "발행요청"], ["sent", "정산서 발송"]].map(([k, l]) => `<th class="center">${l}${d.canEdit && rows.length ? `<br><input type="checkbox" data-monthly-all="${k}" title="보이는 ${rows.length}곳 모두 체크/해제" ${rows.every((r) => r[k]) ? "checked" : ""}>` : ""}</th>`).join("")}<th>메모 / 수정요청</th></tr></thead>
+    <section class="panel">${d.canEdit && monthlyPicked().size ? `<div class="bulk-bar" style="margin:12px"><b>선택한 ${monthlyPicked().size}곳</b>에
+      <select data-monthly-action>${MONTHLY_ACTIONS.map(([k, l]) => `<option value="${k}">${h(l)}</option>`).join("")}</select>
+      <button type="button" class="primary small" data-monthly-apply>적용</button><button type="button" class="ghost small" data-monthly-pick-clear>선택 해제</button></div>` : ""}<div class="table-wrap"><table class="compact monthly-table" data-unit="원">
+      <thead><tr>${d.canEdit ? `<th class="cell-check"><input type="checkbox" data-monthly-pick-all title="보이는 곳 모두 고르기/풀기" aria-label="모두 고르기" ${rows.length && rows.every((r) => monthlyPicked().has(r.brandId)) ? "checked" : ""}></th>` : ""}<th>브랜드</th><th data-nounit="1">건수</th><th>매출</th><th>배송비</th><th>회수</th><th>마진</th><th class="center">확인</th><th class="center">발행요청</th><th class="center">정산서 발송</th><th>메모 / 수정요청</th></tr></thead>
       <tbody>${rows.map((r) => `<tr>
-        <td>${r.code ? `<span class="code-tag">${h(r.code)}</span> ` : ""}${state.brands.some((b) => b.id === r.brandId) && can("brands", "view") ? `<a href="#" class="data-link" data-brand-popup="${h(r.brandId)}" title="공급사 설정 열기(여기서 고치면 공급사 설정에 그대로 반영)">${h(r.brandName)}</a>` : h(r.brandName)}<br><span class="muted" style="font-size:11px">${h(/^[a-z_]+$/.test(r.kind || "") ? settlementLabel(r.kind) : (r.kind || ""))}${(() => { const ev = EVIDENCE_TYPE_SHORT[state.brands.find((b) => b.id === r.brandId)?.evidenceType]; return ev ? ` · <b>${h(ev)}</b>` : ""; })()}${r.source === "manual" ? " · 직접 입력" : r.source === "sheet-only" ? " · 시트 값만" : ""}</span></td>
+        ${d.canEdit ? `<td class="cell-check"><input type="checkbox" data-monthly-pick="${h(r.brandId)}" ${monthlyPicked().has(r.brandId) ? "checked" : ""} aria-label="고르기"></td>` : ""}<td>${r.code ? `<span class="code-tag">${h(r.code)}</span> ` : ""}${state.brands.some((b) => b.id === r.brandId) && can("brands", "view") ? `<a href="#" class="data-link" data-brand-popup="${h(r.brandId)}" title="공급사 설정 열기(여기서 고치면 공급사 설정에 그대로 반영)">${h(r.brandName)}</a>` : h(r.brandName)}<br><span class="muted" style="font-size:11px">${h(/^[a-z_]+$/.test(r.kind || "") ? settlementLabel(r.kind) : (r.kind || ""))}${(() => { const ev = EVIDENCE_TYPE_SHORT[state.brands.find((b) => b.id === r.brandId)?.evidenceType]; return ev ? ` · <b>${h(ev)}</b>` : ""; })()}${r.source === "manual" ? " · 직접 입력" : r.source === "sheet-only" ? " · 시트 값만" : ""}</span></td>
         <td class="num">${r.count ? `<a href="#" class="data-link" data-monthly-requests="${h(r.brandId)}" title="이 달 입금요청 보기">${r.count}</a>` : ""}</td>${cell(r, "sales")}${cell(r, "shipping")}${cell(r, "recovered")}${cell(r, "margin")}
         <td class="center">${chk(r, "checked")}</td><td class="center">${chk(r, "invoiceRequested")}</td><td class="center">${chk(r, "sent")}</td>
         <td class="wrap memo-cell">${h(r.memo)}${r.fixRequest ? `<br><span class="danger-text">${h(r.fixRequest)}</span>` : ""}${d.canEdit ? ` <button class="ghost small" data-monthly-open="${h(r.brandId)}">고치기</button>` : ""}</td>
-      </tr>`).join("") || `<tr><td colspan="10" class="empty">이 달 내역이 없습니다.</td></tr>`}</tbody>
+      </tr>`).join("") || `<tr><td colspan="11" class="empty">이 달 내역이 없습니다.</td></tr>`}</tbody>
     </table></div></section>
     ${(() => {
       const r = d.rows.find((x) => x.brandId === ms.editing);
@@ -16403,18 +16439,28 @@ function bindMonthly() {
   };
   app.querySelector("[data-monthly-month]")?.addEventListener("change", (e) => { ms.month = e.target.value; ms.editing = ""; reload(); });
   app.querySelectorAll("[data-monthly-filter]").forEach((b) => b.addEventListener("click", () => { ms.filter = b.dataset.monthlyFilter; renderApp(); }));
-  // 머리글 체크: 보이는 줄 전체를 한 번에 체크/해제.
-  app.querySelectorAll("[data-monthly-all]").forEach((el) => el.addEventListener("change", async () => {
-    const key = el.dataset.monthlyAll;
-    const ids = [...app.querySelectorAll("[data-monthly-check]")].map((x) => x.dataset.monthlyCheck.split(":")).filter(([, k]) => k === key).map(([id]) => id);
-    const label = { checked: "확인", invoiceRequested: "발행요청", sent: "정산서 발송" }[key];
-    if (!confirm(`보이는 ${ids.length}곳을 모두 '${label}' ${el.checked ? "체크" : "해제"}할까요?`)) { el.checked = !el.checked; return; }
+  // 줄 고르기 → 고른 곳에 액션(확인·발행요청·정산서 발송 체크/해제).
+  const picked = monthlyPicked();
+  app.querySelectorAll("[data-monthly-pick]").forEach((el) => el.addEventListener("change", () => { if (el.checked) picked.add(el.dataset.monthlyPick); else picked.delete(el.dataset.monthlyPick); renderApp(); }));
+  app.querySelector("[data-monthly-pick-all]")?.addEventListener("change", (e) => {
+    const ids = [...app.querySelectorAll("[data-monthly-pick]")].map((x) => x.dataset.monthlyPick);
+    if (e.target.checked) ids.forEach((id) => picked.add(id)); else ids.forEach((id) => picked.delete(id));
+    renderApp();
+  });
+  app.querySelector("[data-monthly-pick-clear]")?.addEventListener("click", () => { picked.clear(); renderApp(); });
+  app.querySelector("[data-monthly-apply]")?.addEventListener("click", async () => {
+    const action = app.querySelector("[data-monthly-action]").value;
+    const [key, on] = action.split(":");
+    const label = (MONTHLY_ACTIONS.find(([k]) => k === action) || [])[1];
+    const ids = [...picked];
+    if (!ids.length || !confirm(`선택한 ${ids.length}곳에 '${label}'을(를) 적용할까요?`)) return;
     try {
-      for (const id of ids) await api(`/api/monthly/${ms.month}/${encodeURIComponent(id)}`, { method: "PUT", body: { [key]: el.checked } });
-      showToast(`${ids.length}곳을 ${el.checked ? "체크" : "해제"}했습니다.`);
+      for (const id of ids) await api(`/api/monthly/${ms.month}/${encodeURIComponent(id)}`, { method: "PUT", body: { [key]: on === "1" } });
+      showToast(`${ids.length}곳에 '${label}'을(를) 적용했습니다.`);
+      picked.clear();
     } catch (e) { showToast(e.message || "저장하지 못했습니다.", "error"); }
     await reload();
-  }));
+  });
   // 건수 → 그 달(주문일 기준) 이 브랜드의 입금요청 목록으로.
   app.querySelectorAll("[data-monthly-requests]").forEach((a) => a.addEventListener("click", (e) => {
     e.preventDefault();
