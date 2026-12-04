@@ -1082,6 +1082,7 @@ function renderAppInner() {
     // 본다. 권한 키는 pipeline 하나로 묶고, 화면 안에서 두 단계를 이어 보여준다.
     ["pipeline", "주문매칭"],
     ["requests", "입금요청"],
+    ["cs", "고객CS"],
     ["trade", "거래"],
     ["brands", "공급사"],
     ["prices", "단가표"],
@@ -1223,7 +1224,7 @@ const TAB_SUBMENUS = {
 // 대분류 아래 중분류로 묶는 메뉴(대표 결정 2026-11-16). 중분류는 원래 탭 그대로(state.tab)라
 // 화면·권한·하위 화면은 바뀌지 않는다. 대분류는 눌러서 펼치고 접는다(▸/▾).
 const NAV_GROUPS = [
-  { key: "buy", label: "결제/구매", children: ["pipeline", "requests"] },
+  { key: "buy", label: "결제/구매", children: ["pipeline", "requests", "cs"] },
   { key: "mall", label: "자사몰관리", children: ["brands", "prices", "productsync"] },
   { key: "settle", label: "정산", children: ["settlement", "monthly", "npb", "closing"] },
   { key: "mgmt", label: "경영관리", children: ["kpi", "cash", "accounts"] },
@@ -1435,6 +1436,7 @@ function renderCurrentTab() {
   if (state.tab === "notify") return renderNotifySettings();
   if (state.tab === "requests") return renderRequests();
   if (state.tab === "prices") return renderPrices();
+  if (state.tab === "cs") return renderCs();
   if (state.tab === "brands") return renderBrands();
   if (state.tab === "procurement") return renderProcurement();
   if (state.tab === "payments") return renderPayments();
@@ -1861,7 +1863,7 @@ function renderRequestRow(item) {
   return `
     <tr class="hub-go" data-row-edit="[data-open-edit-request-popup]">
       <td class="m-check"><input type="checkbox" aria-label="${h(item.orderNo)} 선택" data-select-request="${item.id}" ${state.selectedRequestIds.includes(item.id) ? "checked" : ""}></td>
-      <td class="m-actions"><div class="row-actions">${item.status !== "paid" ? `<button data-pay-request="${item.id}">입금완료</button>` : ""}${item.status === "paid" && shipNotifyOn(item) ? `<button data-ship-notify="${item.id}" title="브랜드 출고 담당자에게 문자·메일">출고 요청</button>` : ""}<button data-open-edit-request-popup="${item.id}">수정</button><button class="danger icon-btn" data-delete-request="${item.id}" aria-label="삭제" title="삭제">×</button></div></td>
+      <td class="m-actions"><div class="row-actions">${item.status !== "paid" ? `<button data-pay-request="${item.id}">입금완료</button>` : ""}${item.status === "paid" && shipNotifyOn(item) ? `<button data-ship-notify="${item.id}" title="브랜드 출고 담당자에게 문자·메일">출고 요청</button>` : ""}${item.orderNo && can("cs", "send") ? `<button data-cs-order="${h(item.orderNo)}" title="이 주문 고객에게 품절·지연 안내 문자">고객 문자</button>` : ""}<button data-open-edit-request-popup="${item.id}">수정</button><button class="danger icon-btn" data-delete-request="${item.id}" aria-label="삭제" title="삭제">×</button></div></td>
       <td class="m-status">${renderRowStatusSelect(item)}${shipSentTags(item)}</td>
       <td class="m-hide">${settlementLabel(item.settlementType)}</td>
       <td class="m-title">${h(item.brandName)}</td>
@@ -2627,6 +2629,172 @@ function renderBrands() {
       </div>
     </section>
   `;
+}
+
+// --- 고객CS 문자 ---------------------------------------------------------------------
+// 주문번호로 품목을 불러와 템플릿에 채우고, 붙여 넣은 번호로 카페24 문자를 보낸다. 연락처는 저장하지 않는다.
+function csState() {
+  if (!state.cs) state.cs = { screen: "send", data: null, loading: false, orderNo: "", order: null, picked: null, templateId: "", extra: {}, content: "", dirty: false, phone: "", busy: false };
+  return state.cs;
+}
+const CS_EXTRA_FIELDS = [["예상출고일", "예상 출고일(예: 12/10)"], ["환불금액", "환불 금액(원)"], ["대체상품", "대체 상품명"]];
+const csDigits = (v) => String(v || "").replace(/\D/g, "");
+function csBytes(text) { let n = 0; for (const ch of String(text || "")) n += ch.charCodeAt(0) > 127 ? 2 : 1; return n; }
+function csItemLabel(it, withQty = true) {
+  const opt = String(it.optionName || "").trim();
+  return `${String(it.itemName || "").trim()}${opt ? `(${opt})` : ""}${withQty && Number(it.quantity) > 1 ? ` ×${Number(it.quantity)}` : ""}`;
+}
+function csVars(c) {
+  const o = c.order || {};
+  const items = (o.items || []).filter((it) => !c.picked || c.picked.has(it.key));
+  const first = items[0] ? csItemLabel(items[0], false) : "";
+  const refund = items.reduce((sum, it) => sum + Number(it.amount ?? 0), 0);
+  return { 주문번호: o.orderNo || "", 주문자: o.customerName || "고객", 브랜드: o.brandName || "",
+    상품: items.length > 1 ? `${first} 외 ${items.length - 1}건` : first, 상품목록: items.map((it) => `- ${csItemLabel(it)}`).join("\n"),
+    예상출고일: c.extra.예상출고일 || "", 환불금액: c.extra.환불금액 || (refund ? money.format(refund) : ""), 대체상품: c.extra.대체상품 || "",
+    고객센터: c.data?.csPhone || "" };
+}
+function csFill(c) {
+  const t = (c.data?.templates || []).find((x) => x.id === c.templateId) || (c.data?.templates || [])[0];
+  if (!t) return "";
+  const vars = csVars(c);
+  return String(t.text).replace(/\{([^}]+)\}/g, (m, k) => (k in vars && vars[k] !== "" ? vars[k] : m));
+}
+async function loadCs() {
+  const c = csState();
+  c.loading = true;
+  try { c.data = await api("/api/cs"); if (!c.templateId) c.templateId = c.data.templates[0]?.id || ""; }
+  catch (e) { showToast(e.message, "error"); }
+  c.loading = false;
+  if (state.tab === "cs") renderApp();
+}
+async function csLoadOrder(orderNo) {
+  const c = csState();
+  c.orderNo = String(orderNo || "").trim();
+  c.order = null; c.picked = null; c.extra = {}; c.dirty = false;
+  if (!c.orderNo) return renderApp();
+  c.busy = true; renderApp();
+  try {
+    const r = await api(`/api/cs/order?orderNo=${encodeURIComponent(c.orderNo)}`);
+    c.order = r.order;
+    c.picked = new Set(r.order.items.map((it) => it.key));
+    // 입금 전이면 '품절 안내(입금 전)', 입금 후면 '환불' 문구를 먼저 고른다.
+    const prefer = r.order.paid ? "soldout_refund" : "soldout_before";
+    if ((c.data?.templates || []).some((t) => t.id === prefer)) c.templateId = prefer;
+    c.content = csFill(c);
+  } catch (e) { showToast(e.message, "error"); }
+  c.busy = false;
+  renderApp();
+}
+function renderCs() {
+  const c = csState();
+  if (!c.data && !c.loading) loadCs();
+  const d = c.data;
+  const head = pageHead("고객CS", "주문 고객에게 품절·출고 지연 등을 문자로 알립니다. 고객 연락처는 pay에 저장하지 않습니다(보낸 기록에는 가린 번호만).");
+  const tabs = `<div class="npb-subnav">${[["send", "문자 보내기"], ["log", `보낸 내역${d ? ` ${d.messages.length}` : ""}`], ["templates", "문구 관리"]]
+    .map(([k, l]) => `<button class="npb-subtab ${c.screen === k ? "active" : ""}" data-cs-screen="${k}">${l}</button>`).join("")}</div>`;
+  if (!d) return `${head}${tabs}<section class="panel"><div class="panel-body"><p class="muted">불러오는 중…</p></div></section>`;
+  if (c.screen === "log") {
+    return `${head}${tabs}<section class="panel"><div class="table-wrap"><table class="compact"><thead><tr><th>보낸 때</th><th>주문번호</th><th>브랜드</th><th>문구</th><th>받는 번호</th><th>종류</th><th>결과</th><th>보낸 사람</th></tr></thead><tbody>
+      ${d.messages.map((m) => `<tr title="${h(m.content)}"><td>${h(String(m.at).slice(0, 16).replace("T", " "))}</td><td>${h(m.orderNo)}</td><td>${h(m.brandName)}</td><td>${h(m.templateName || "")}</td>
+        <td>${h(m.phoneMasked)}</td><td>${m.type === "LMS" ? "장문" : "단문"} <span class="muted">${m.bytes}byte</span></td>
+        <td>${m.ok ? '<span class="badge ok">보냄</span>' : `<span class="badge warn" title="${h(m.error)}">실패</span>`}</td><td>${h(m.by)}</td></tr>
+        <tr class="cs-log-body"><td colspan="8" class="muted" style="font-size:12px;white-space:pre-wrap">${h(m.content)}</td></tr>`).join("") || `<tr><td colspan="8" class="empty">보낸 문자가 없습니다.</td></tr>`}
+    </tbody></table></div></section>`;
+  }
+  if (c.screen === "templates") {
+    const list = c.editTemplates || d.templates.map((t) => ({ ...t }));
+    c.editTemplates = list;
+    return `${head}${tabs}<section class="panel"><div class="panel-body">
+      <p class="muted" style="font-size:12px">쓸 수 있는 칸: ${d.vars.map((v) => `<code>{${h(v)}}</code>`).join(" ")} — {상품}은 고른 품목이 여러 개면 "A 외 n건"으로 들어갑니다.</p>
+      <div class="field"><label>고객센터 안내(문구의 {고객센터})</label><input data-cs-phone-center value="${h(d.csPhone || "")}" placeholder="예: 카카오톡 @우프 또는 02-000-0000"></div>
+      ${list.map((t, i) => `<div class="field" style="border:1px solid var(--line);border-radius:10px;padding:10px">
+        <div class="field two"><div><label>이름</label><input data-cs-t-name="${i}" value="${h(t.name)}"></div><div style="display:flex;align-items:end;justify-content:flex-end"><button type="button" data-cs-t-del="${i}">지우기</button></div></div>
+        <label>문구 <span class="muted" style="font-weight:400">${csBytes(t.text)}byte</span></label><textarea data-cs-t-text="${i}" rows="3">${h(t.text)}</textarea></div>`).join("")}
+      <div class="toolbar"><button type="button" data-cs-t-add>문구 추가</button>${d.canSend ? `<button class="primary" type="button" data-cs-t-save>저장</button>` : ""}</div>
+    </div></section>`;
+  }
+  const o = c.order;
+  const tpl = d.templates.find((t) => t.id === c.templateId) || d.templates[0];
+  const used = new Set((String(tpl?.text || "").match(/\{([^}]+)\}/g) || []).map((m) => m.slice(1, -1)));
+  const bytes = csBytes(c.content);
+  const left = [...new Set((c.content.match(/\{([^}]+)\}/g) || []).map((m) => m.slice(1, -1)))];
+  const phone = csDigits(c.phone);
+  const phoneOk = /^01[016789]\d{7,8}$/.test(phone);
+  return `${head}${tabs}
+    <section class="layout">
+      <div class="panel">
+        <div class="panel-head"><h2>주문</h2></div>
+        <div class="panel-body">
+          <form class="toolbar" data-cs-order-form style="gap:8px"><input name="orderNo" value="${h(c.orderNo)}" placeholder="주문번호 (예: 20261204-0000123)" style="flex:1"><button class="primary" type="submit" ${c.busy ? "disabled" : ""}>${c.busy ? "불러오는 중…" : "불러오기"}</button></form>
+          ${o ? `<p style="margin:10px 0 6px"><b>${h(o.orderNo)}</b> · ${h(o.brandName || "-")} · 주문자 ${h(o.customerName || "-")} · ${o.paid ? '<span class="badge ok">입금 완료</span>' : '<span class="badge muted">입금 전</span>'} <span class="muted" style="font-size:12px">(${o.source === "request" ? "입금요청 품목" : "카페24 주문 품목"})</span></p>
+            <p class="muted" style="font-size:12px;margin:0 0 6px">문자에 넣을 품목을 고르세요(품절·지연된 것만).</p>
+            ${o.items.map((it) => `<label class="cs-item"><input type="checkbox" data-cs-item="${h(it.key)}" ${c.picked?.has(it.key) ? "checked" : ""}> ${h(csItemLabel(it))} <span class="muted">${money.format(it.amount || 0)}원</span>${it.brandName && o.brandName.includes(",") ? ` <span class="badge muted">${h(it.brandName)}</span>` : ""}</label>`).join("") || '<p class="muted">품목이 없습니다.</p>'}`
+            : `<p class="muted" style="margin-top:10px">주문번호를 넣고 불러오면 품목이 나옵니다. 입금요청 목록의 [고객 문자] 버튼으로도 열 수 있습니다.</p>`}
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h2>문자</h2></div>
+        <div class="panel-body">
+          <div class="field"><label>문구</label><select data-cs-template>${d.templates.map((t) => `<option value="${h(t.id)}" ${tpl?.id === t.id ? "selected" : ""}>${h(t.name)}</option>`).join("")}</select></div>
+          ${CS_EXTRA_FIELDS.filter(([k]) => used.has(k)).map(([k, ph]) => `<div class="field"><label>${h(k)}</label><input data-cs-extra="${h(k)}" value="${h(c.extra[k] ?? (k === "환불금액" ? csVars(c).환불금액 : ""))}" placeholder="${h(ph)}"></div>`).join("")}
+          <div class="field"><label>보낼 내용 <span class="muted" style="font-weight:400">${bytes}byte · ${bytes > 90 ? "장문(LMS)" : "단문(SMS)"}</span>${c.dirty ? ' <button type="button" class="small" data-cs-refill>문구 다시 채우기</button>' : ""}</label>
+            <textarea data-cs-content rows="7">${h(c.content)}</textarea>
+            ${left.length ? `<p class="danger-text" style="font-size:12px;margin:4px 0 0">채울 칸: ${left.map((x) => `{${h(x)}}`).join(", ")}${left.includes("고객센터") && !d.csPhone ? " — '문구 관리'에서 고객센터 안내를 한 번 넣어 두면 자동으로 채워집니다." : " — 위 칸에 넣거나 내용에서 직접 고치세요."}</p>` : ""}</div>
+          <div class="field"><label>받는 번호 <span class="muted" style="font-weight:400">(붙여 넣기 — 저장하지 않음)</span></label><input data-cs-phone value="${h(c.phone)}" inputmode="tel" placeholder="010-0000-0000" autocomplete="off">
+            ${c.phone && !phoneOk ? '<p class="danger-text" style="font-size:12px;margin:4px 0 0">휴대폰 번호(010…)를 확인하세요.</p>' : ""}</div>
+          ${d.senderNo ? "" : '<p class="danger-text" style="font-size:12px">발신번호가 없습니다. 관리/설정 › 알림 설정에서 문자 발신번호를 먼저 고르세요.</p>'}
+          ${d.canSend ? `<div class="toolbar"><button class="primary" type="button" data-cs-send ${o && phoneOk && c.content.trim() && !left.length && d.senderNo && !c.sending ? "" : "disabled"}>${c.sending ? "보내는 중…" : "문자 보내기"}</button></div>` : ""}
+        </div>
+      </div>
+    </section>`;
+}
+function bindCs() {
+  const c = csState();
+  const on = (sel, ev, fn) => app.querySelectorAll(sel).forEach((el) => el.addEventListener(ev, fn));
+  const keepFocus = (sel, fn) => on(sel, "input", (e) => { const el = e.currentTarget; const pos = el.selectionStart; fn(el); renderApp(); const again = app.querySelector(`${sel}${el.dataset.csExtra ? `[data-cs-extra="${el.dataset.csExtra}"]` : ""}`); if (again) { again.focus(); try { again.setSelectionRange(pos, pos); } catch {} } });
+  on("[data-cs-screen]", "click", (e) => { c.screen = e.currentTarget.dataset.csScreen; if (c.screen !== "templates") c.editTemplates = null; renderApp(); });
+  on("[data-cs-order-form]", "submit", (e) => { e.preventDefault(); csLoadOrder(e.currentTarget.orderNo.value); });
+  on("[data-cs-item]", "change", (e) => { const k = e.currentTarget.dataset.csItem; if (e.currentTarget.checked) c.picked.add(k); else c.picked.delete(k); if (!c.dirty) c.content = csFill(c); renderApp(); });
+  on("[data-cs-template]", "change", (e) => { c.templateId = e.currentTarget.value; c.content = csFill(c); c.dirty = false; renderApp(); });
+  keepFocus("[data-cs-extra]", (el) => { c.extra[el.dataset.csExtra] = el.value; if (!c.dirty) c.content = csFill(c); });
+  keepFocus("[data-cs-content]", (el) => { c.content = el.value; c.dirty = true; });
+  keepFocus("[data-cs-phone]", (el) => { c.phone = el.value; });
+  on("[data-cs-refill]", "click", () => { c.content = csFill(c); c.dirty = false; renderApp(); });
+  on("[data-cs-send]", "click", async () => {
+    const phone = csDigits(c.phone);
+    const masked = `${phone.slice(0, 3)}-****-${phone.slice(-4)}`;
+    if (!confirm(`${masked} 번호로 이 문자를 보낼까요?\n\n${c.content}`)) return;
+    c.sending = true; renderApp();
+    const tpl = (c.data.templates || []).find((t) => t.id === c.templateId);
+    try {
+      await api("/api/cs/send", { method: "POST", body: { orderNo: c.order?.orderNo, brandName: c.order?.brandName, phone, content: c.content,
+        templateId: tpl?.id, templateName: tpl?.name, items: (c.order?.items || []).filter((it) => c.picked.has(it.key)).map((it) => csItemLabel(it)) } });
+      showToast(`${masked}로 문자를 보냈습니다.`);
+      c.phone = ""; // 번호는 남겨 두지 않는다
+      await loadCs();
+    } catch (error) { showToast(error.message, "error"); await loadCs(); }
+    c.sending = false; renderApp();
+  });
+  // 문구 관리
+  const readT = () => (c.editTemplates || []).map((t, i) => ({ ...t, name: app.querySelector(`[data-cs-t-name="${i}"]`)?.value ?? t.name, text: app.querySelector(`[data-cs-t-text="${i}"]`)?.value ?? t.text }));
+  on("[data-cs-t-add]", "click", () => { c.editTemplates = [...readT(), { id: `t${Date.now()}`, name: "새 문구", text: "[우프] {주문자}님, " }]; renderApp(); });
+  on("[data-cs-t-del]", "click", (e) => { const i = Number(e.currentTarget.dataset.csTDel); c.editTemplates = readT().filter((_, k) => k !== i); renderApp(); });
+  on("[data-cs-t-save]", "click", async () => {
+    try {
+      await api("/api/cs/templates", { method: "PUT", body: { templates: readT(), csPhone: app.querySelector("[data-cs-phone-center]")?.value || "" } });
+      showToast("문구를 저장했습니다."); c.editTemplates = null; await loadCs();
+    } catch (error) { showToast(error.message, "error"); }
+  });
+}
+// 입금요청 목록의 [고객 문자] → 고객CS 화면으로 그 주문을 열고 간다.
+function openCsFor(orderNo) {
+  state.tab = "cs";
+  const c = csState();
+  c.screen = "send";
+  clearEditing?.();
+  if (!c.data) loadCs().then(() => csLoadOrder(orderNo)); else csLoadOrder(orderNo);
+  renderApp();
 }
 
 // --- 단가표 › 상품 매칭 --------------------------------------------------------
@@ -3799,6 +3967,7 @@ async function loadShipPreview() {
 function bindShipSend() {
   app.querySelector("[data-ship-form-selected]")?.addEventListener("click", (e) => { e.currentTarget.closest("details")?.removeAttribute("open"); downloadShipForm([...state.selectedRequestIds]); });
   app.querySelectorAll("[data-ship-notify]").forEach((b) => b.addEventListener("click", (e) => { e.stopPropagation(); openShipSend([b.dataset.shipNotify]); }));
+  app.querySelectorAll("[data-cs-order]").forEach((b) => b.addEventListener("click", (e) => { e.stopPropagation(); openCsFor(b.dataset.csOrder); }));
   app.querySelector("[data-ship-notify-selected]")?.addEventListener("click", () => openShipSend([...state.selectedRequestIds]));
   const ss = state.shipSend;
   if (!ss) return;
@@ -4236,6 +4405,7 @@ function bindCurrentTab() {
   setTimeout(() => alignV2Tables(), 0);
   if (state.tab === "requests") bindRequests();
   if (state.tab === "prices") bindPrices();
+  if (state.tab === "cs") bindCs();
   if (state.tab === "brands") bindBrands();
   if (state.tab === "procurement" || state.tab === "accounts") bindProcurement();
   if (state.tab === "notify") { bindShipSettings(); bindTeamAlertSettings(); }
