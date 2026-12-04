@@ -3216,3 +3216,19 @@ button.ghost:hover,
 }
 .row-actions button.danger { background: #fff0f1; color: var(--red); border: 1px solid #ffd9dd; }
 .row-actions button.danger:hover { background: #ffe0e3; color: var(--red); }
+
+/* 필터 드롭다운: 메뉴가 버튼 폭에 묶여 '입 금 대 기'처럼 한 글자씩 줄바꿈되던 것(2026-12-04) */
+.multi-filter-menu { right: auto; min-width: 100%; width: max-content; max-width: 320px; border-radius: 0 8px 8px 8px; }
+.multi-filter-option { white-space: nowrap; }
+
+/* 표 머리글 정렬 버튼: 머리글 글자처럼 보이게 */
+button.th-sort { background: none; border: 0; padding: 0; min-height: 0; font: inherit; color: inherit; cursor: pointer; white-space: nowrap; }
+button.th-sort:hover { background: none; color: var(--blue); }
+button.th-sort.on { color: var(--blue); }
+
+/* 긴 입력칸의 위쪽 저장 버튼: 스크롤해도 위에 붙어 따라온다 */
+.form-top-save { position: sticky; top: 0; z-index: 4; display: flex; justify-content: flex-end; padding: 6px 0; margin: -6px 0 4px;
+  background: linear-gradient(var(--bg-card, #fff) 75%, rgba(255, 255, 255, 0)); }
+
+/* 데이터 링크(다른 화면·설정으로 이동) */
+a.data-link { color: var(--blue); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
