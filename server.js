@@ -13205,6 +13205,52 @@ async function routeApi(req, res, url) {
   }
 
   // 입고예정 목록(대시보드 '입고예정'): 아직 입고 안 된 발주서 + 최근 2주 입고(되돌리기용).
+  // --- 목록 일괄변경(공급사·거래처·납품지·품목) ------------------------------------
+  // 고른 줄들의 한 항목을 한 번에 바꾼다. 항목마다 허용 값을 검사하고, 한 번만 저장·이력.
+  // 계약 이력이 걸린 항목(정산유형·수수료 등)이나 코드가 바뀌는 항목(자재 종류)은 넣지 않는다.
+  const bulkMatch = pathname.match(/^\/api\/bulk\/(brands|partners|deliveryPlaces|materials)$/);
+  if (bulkMatch && method === "POST") {
+    const coll = bulkMatch[1];
+    const perm = coll === "brands" ? ["brands", "edit"] : ["procurement", "edit"];
+    if (!requirePermission(actor, res, perm[0], perm[1])) return;
+    const body = await readBody(req);
+    const bool = (v) => (v === true || v === "true" ? true : v === false || v === "false" ? false : undefined);
+    const oneOf = (map) => (v) => (v === "" || map[v] ? String(v || "") : undefined);
+    const text = (n) => (v) => String(v ?? "").trim().slice(0, n);
+    const partnerIds = new Set(db.partners.map((x) => x.id));
+    const FIELDS = {
+      brands: { evidenceType: oneOf(EVIDENCE_TYPES), isActive: bool, payAfterShipping: bool,
+        businessUnit: oneOf({ wooof: 1, pb: 1, npb: 1, service: 1 }) },
+      partners: { category: (v) => (partnerCategories.has(v) ? v : undefined), paymentTiming: oneOf(PAYMENT_TIMINGS),
+        priceMode: (v) => (v === "gross" || v === "supply" ? v : undefined), orderMethod: text(60), invoiceTiming: text(60), isActive: bool },
+      deliveryPlaces: { stockLocation: (v) => (v === "" || stockLocationsOf(db).some((l) => l.key === v) ? String(v || "") : undefined) },
+      materials: { partnerId: (v) => (v === "" || partnerIds.has(v) ? String(v || "") : undefined), isActive: bool, orderUnit: text(20),
+        group: text(200), leadTimeDays: (v) => (String(v).trim() === "" ? 0 : Number.isFinite(Number(v)) && Number(v) >= 0 ? Math.round(Number(v)) : undefined) }
+    };
+    const field = String(body.field || "");
+    const check = FIELDS[coll][field];
+    if (!check) { sendJson(res, 400, { error: "일괄로 바꿀 수 없는 항목입니다." }); return; }
+    const value = check(body.value);
+    if (value === undefined) { sendJson(res, 400, { error: "바꿀 값이 올바르지 않습니다." }); return; }
+    const ids = new Set((Array.isArray(body.ids) ? body.ids : []).map(String));
+    const list = (db[coll] || []).filter((x) => ids.has(x.id));
+    if (!list.length) { sendJson(res, 400, { error: "고른 항목이 없습니다." }); return; }
+    let changed = 0;
+    for (const rec of list) {
+      if (rec[field] === value) continue;
+      rec[field] = value;
+      rec.updatedAt = now();
+      changed += 1;
+    }
+    const label = { brands: "공급사", partners: "거래처", deliveryPlaces: "납품지", materials: "품목" }[coll];
+    if (changed) {
+      addAudit(db, actor, "update", coll, "bulk", `${label} ${changed}건 일괄변경: ${field} = ${value === "" ? "(빈칸)" : value}`, null, { ids: list.map((x) => x.id), field, value });
+      await writeDb(db);
+    }
+    sendJson(res, 200, { changed, total: list.length });
+    return;
+  }
+
   if (pathname === "/api/purchase-orders/receipts" && method === "GET") {
     const ctx = await receiptCtx(db);
     const today = kstToday();

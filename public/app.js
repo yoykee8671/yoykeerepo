@@ -654,6 +654,16 @@ function formatPaidAtCell(value) {
   return `${h(datePart)}<br><span class="muted">${h(timePart)}</span>`;
 }
 
+// 공유 링크: ?guide=가이드id → 사용가이드의 그 페이지. 로그인 전에 열었으면 로그인 뒤에 간다. 한 번 쓰고 주소에서 지운다.
+function applyDeepLinks() {
+  const params = new URLSearchParams(location.search);
+  const guideLink = params.get("guide");
+  if (!guideLink || params.get("clobe") || params.get("cafe24")) return;
+  state.tab = "guide";
+  guideState().selected = guideLink;
+  history.replaceState(null, "", location.pathname);
+}
+
 async function init() {
   if (location.pathname.startsWith("/share/")) {
     await renderShare(location.pathname.split("/").pop());
@@ -691,6 +701,7 @@ async function init() {
   // Landing back from the clobe OAuth redirect. Strip the query so a reload
   // doesn't replay the toast.
   const params = new URLSearchParams(location.search);
+  applyDeepLinks();
   const clobeResult = params.get("clobe");
   const cafe24Result = params.get("cafe24");
   if (clobeResult || cafe24Result) {
@@ -788,6 +799,7 @@ function renderLogin(error = "") {
       });
       state.admin = result.admin;
       await loadAll();
+      applyDeepLinks();
       renderApp();
     } catch (err) {
       renderLogin(err.message);
@@ -894,9 +906,101 @@ function addTopSaveButtons() {
   });
 }
 
+// --- 목록 일괄변경(공급사·거래처·납품지·품목) --------------------------------------
+// 줄을 고르고 "선택한 n건의 [항목]을 [값]으로 일괄변경". 서버 /api/bulk/:목록 이 항목·값을 다시 검사한다.
+function bulkState(coll) {
+  if (!state.bulk) state.bulk = {};
+  if (!state.bulk[coll]) state.bulk[coll] = { ids: new Set(), field: "", value: "" };
+  return state.bulk[coll];
+}
+function bulkFields(coll) {
+  const yesNo = (t, f) => [["true", t], ["false", f]];
+  if (coll === "brands") return [
+    { key: "evidenceType", label: "증빙유형", options: [["", "빈칸(선택 안 함)"], ...Object.entries(EVIDENCE_TYPE_LABELS)] },
+    { key: "isActive", label: "거래 상태", options: yesNo("거래중", "거래중지(숨김)") },
+    { key: "businessUnit", label: "사업부", options: [["", "미지정"], ["wooof", "우프(입점)"], ["pb", "PB"], ["npb", "NPB"], ["service", "용역"]] },
+    { key: "payAfterShipping", label: "입금 시점", options: [["false", "주문 즉시 입금요청"], ["true", "출고 후 입금"]] }
+  ];
+  if (coll === "partners") {
+    const opt = state.partnerOptions || {};
+    return [
+      { key: "category", label: "구분", options: Object.entries(PARTNER_CATEGORY_LABELS) },
+      { key: "paymentTiming", label: "지급 시점", options: Object.entries(PAYMENT_TIMING_LABELS) },
+      { key: "priceMode", label: "금액 계산 방식", options: [["supply", "부가세 별도(공급가)"], ["gross", "부가세 포함"]] },
+      { key: "orderMethod", label: "발주방식", options: [["", "(빈칸)"], ...(opt.orderMethods || []).map((x) => [x, x])] },
+      { key: "invoiceTiming", label: "증빙구분", options: [["", "(빈칸)"], ...(opt.evidenceTypes || []).map((x) => [x, x])] },
+      { key: "isActive", label: "상태", options: yesNo("사용", "보관(안 씀)") }
+    ];
+  }
+  if (coll === "deliveryPlaces") return [
+    { key: "stockLocation", label: "재고 위치", options: [["", "재고 안 셈(연결 없음)"], ...stockLocationChoices().map((l) => [l.key, l.name])] }
+  ];
+  return [
+    { key: "partnerId", label: "기본 거래처", options: [["", "(없음)"], ...(state.partners || []).filter((p) => p.isActive !== false).map((p) => [p.id, p.name])] },
+    { key: "leadTimeDays", label: "리드타임(일)", input: "number" },
+    { key: "orderUnit", label: "발주 단위", input: "text" },
+    { key: "group", label: "묶음(그룹)", input: "text" },
+    { key: "isActive", label: "사용 여부", options: yesNo("사용", "안 씀") }
+  ];
+}
+const bulkCell = (coll, id) => `<td class="cell-check"><input type="checkbox" data-bulk-pick="${coll}" value="${h(id)}" ${bulkState(coll).ids.has(id) ? "checked" : ""} aria-label="고르기"></td>`;
+const bulkHeadCell = (coll) => `<th class="cell-check"><input type="checkbox" data-bulk-all="${coll}" title="보이는 것 모두 고르기/풀기" aria-label="모두 고르기"></th>`;
+function renderBulkBar(coll) {
+  const b = bulkState(coll);
+  if (!b.ids.size) return "";
+  const fields = bulkFields(coll);
+  const f = fields.find((x) => x.key === b.field) || fields[0];
+  const valueCtl = f.options
+    ? `<select data-bulk-value="${coll}">${f.options.map(([k, l]) => `<option value="${h(k)}" ${String(b.value) === String(k) ? "selected" : ""}>${h(l)}</option>`).join("")}</select>`
+    : `<input data-bulk-value="${coll}" type="${f.input === "number" ? "number" : "text"}" value="${h(b.value)}" style="width:140px">`;
+  return `<div class="bulk-bar"><b>선택한 ${b.ids.size}건</b>의
+    <select data-bulk-field="${coll}">${fields.map((x) => `<option value="${x.key}" ${x.key === f.key ? "selected" : ""}>${h(x.label)}</option>`).join("")}</select> 을(를)
+    ${valueCtl} (으)로 <button type="button" class="primary small" data-bulk-apply="${coll}">일괄변경</button>
+    <button type="button" class="ghost small" data-bulk-clear="${coll}">선택 해제</button></div>`;
+}
+function bindBulk() {
+  const on = (sel, ev, fn) => app.querySelectorAll(sel).forEach((el) => el.addEventListener(ev, fn));
+  // 머리글 체크: 화면에 보이는 줄이 모두 골라져 있으면 체크된 것으로 보인다.
+  app.querySelectorAll("[data-bulk-all]").forEach((el) => {
+    const coll = el.dataset.bulkAll;
+    const boxes = [...app.querySelectorAll(`[data-bulk-pick="${coll}"]`)];
+    const n = boxes.filter((x) => x.checked).length;
+    el.checked = boxes.length > 0 && n === boxes.length;
+    el.indeterminate = n > 0 && n < boxes.length;
+  });
+  on("[data-bulk-pick]", "change", (e) => { const b = bulkState(e.target.dataset.bulkPick); if (e.target.checked) b.ids.add(e.target.value); else b.ids.delete(e.target.value); renderApp(); });
+  on("[data-bulk-all]", "change", (e) => {
+    const coll = e.target.dataset.bulkAll;
+    const b = bulkState(coll);
+    const ids = [...app.querySelectorAll(`[data-bulk-pick="${coll}"]`)].map((x) => x.value);
+    if (e.target.checked) ids.forEach((id) => b.ids.add(id)); else ids.forEach((id) => b.ids.delete(id));
+    renderApp();
+  });
+  on("[data-bulk-field]", "change", (e) => { const b = bulkState(e.target.dataset.bulkField); b.field = e.target.value; b.value = ""; renderApp(); });
+  on("[data-bulk-value]", "change", (e) => { bulkState(e.target.dataset.bulkValue).value = e.target.value; });
+  on("[data-bulk-clear]", "click", (e) => { bulkState(e.target.dataset.bulkClear).ids.clear(); renderApp(); });
+  on("[data-bulk-apply]", "click", async (e) => {
+    const coll = e.target.dataset.bulkApply;
+    const b = bulkState(coll);
+    const fields = bulkFields(coll);
+    const f = fields.find((x) => x.key === b.field) || fields[0];
+    const ctl = app.querySelector(`[data-bulk-value="${coll}"]`);
+    const value = ctl ? ctl.value : b.value;
+    const shown = f.options ? (f.options.find(([k]) => String(k) === String(value)) || [])[1] : value || "(빈칸)";
+    if (!confirm(`선택한 ${b.ids.size}건의 '${f.label}'을(를) '${shown}'(으)로 바꿀까요?`)) return;
+    try {
+      const r = await api(`/api/bulk/${coll}`, { method: "POST", body: { ids: [...b.ids], field: f.key, value } });
+      showToast(`${r.changed}건을 바꿨습니다.${r.total - r.changed ? ` (${r.total - r.changed}건은 이미 같은 값)` : ""}`);
+      b.ids.clear();
+      await refreshAndRender();
+    } catch (error) { showToast(error.message, "error"); }
+  });
+}
+
 function renderApp() {
   renderAppInner();
   addTopSaveButtons();
+  bindBulk();
   if (!isRequestPopup && !isBrandPopup && !PROCUREMENT_POPUPS[procurementPopupKind]) {
     enhanceLayouts();
     restoreScroll(currentViewKey());
@@ -2278,6 +2382,7 @@ function renderGuide() {
   const body = g.editing ? renderGuideEditor() : current ? `
       <div class="panel-head"><h2>${h(current.title)}</h2>
         <div class="toolbar">${current.menu && current.menu !== "guide" ? `<button class="ghost small" data-guide-go="${h(current.menu)}">${h(guideMenuLabel(current.menu))} 화면으로</button>` : ""}
+          <button class="small" data-guide-link="${h(current.id)}" title="이 가이드 페이지로 바로 들어오는 주소를 복사합니다(받는 사람도 pay 로그인 필요)">링크 복사</button>
           ${g.canEdit ? `<button class="small" data-guide-edit="${h(current.id)}">편집</button>` : ""}</div></div>
       <div class="panel-body guide-body">${renderGuideBody(current.body)}
         ${(current.attachments || []).length ? `<h3>양식·첨부 파일</h3><ul>${current.attachments.map((a) => `<li><a href="${h(guideSafeUrl(a.url))}" download>${h(a.name)}</a></li>`).join("")}</ul>` : ""}
@@ -2341,6 +2446,11 @@ function bindGuide() {
   on("[data-guide-open]", "click", (e) => { g.selected = e.currentTarget.dataset.guideOpen; g.editing = null; renderApp(); });
   on("[data-guide-go]", "click", (e) => { state.tab = e.currentTarget.dataset.guideGo; renderApp(); });
   on("[data-guide-new]", "click", () => { g.editing = { isNew: true, id: `g${Date.now().toString(36)}`, title: "", menu: "", body: "", attachments: [] }; renderApp(); });
+  on("[data-guide-link]", "click", async (e) => {
+    const url = `${location.origin}/?guide=${encodeURIComponent(e.currentTarget.dataset.guideLink)}`;
+    try { await navigator.clipboard.writeText(url); showToast("가이드 링크를 복사했습니다. 메신저에 붙여 넣으면 됩니다."); }
+    catch { prompt("아래 주소를 복사하세요", url); }
+  });
   on("[data-guide-edit]", "click", (e) => {
     const x = g.guides.find((y) => y.id === e.currentTarget.dataset.guideEdit);
     if (x) { g.editing = { ...x, attachments: [...(x.attachments || [])] }; renderApp(); }
@@ -2433,10 +2543,11 @@ function renderBrands() {
           <input data-brand-filter-q placeholder="공급사명, 운영 브랜드, 카페24 코드·공급사명, 사업자명 검색" value="${h(state.brandFilterQ)}">
           <div class="npb-subnav" style="margin:8px 0 0">${[["all", "거래중"], ["active", "최근 6개월 거래"], ["dormant", `장기 미거래 ${(state.brandActivity?.dormant || []).length || ""}`], ["stopped", `거래중지 ${state.brands.filter((b) => b.isActive === false && b.type !== "reference").length || ""}`], ["reference", "참고시트"]].map(([k, l]) => `<button class="npb-subtab ${(state.brandDormantFilter || "all") === k ? "active" : ""}" data-brand-dormant="${k}">${l}</button>`).join("")}</div>
         </div>
+        ${renderBulkBar("brands")}
         <div class="table-wrap">
           <table class="compact brands-table" data-unit="원">
-            <thead><tr><th>공급사 · 카페24</th><th>정산유형</th><th data-nounit="1">요청</th><th>금액/채권잔액</th><th>외상잔액</th><th>사업자</th><th>프로모션</th><th>공유</th><th>작업</th></tr></thead>
-            <tbody>${brandRows.map(renderBrandRow).join("") || `<tr><td colspan="9" class="empty">표시할 공급사가 없습니다.</td></tr>`}</tbody>
+            <thead><tr>${bulkHeadCell("brands")}<th>공급사 · 카페24</th><th>정산유형</th><th data-nounit="1">요청</th><th>금액/채권잔액</th><th>외상잔액</th><th>사업자</th><th>프로모션</th><th>공유</th><th>작업</th></tr></thead>
+            <tbody>${brandRows.map(renderBrandRow).join("") || `<tr><td colspan="10" class="empty">표시할 공급사가 없습니다.</td></tr>`}</tbody>
           </table>
         </div>
         <div class="panel-body">
@@ -3083,7 +3194,7 @@ function renderBrandRow(brand) {
   const share = `${location.origin}/share/${brand.shareToken}`;
   return `
     <tr class="hub-go" data-row-edit="[data-edit-brand]">
-      <td>${codeTag(brand)}${brand.starred ? "★ " : ""}${h(brand.name)}${brandCafe24Tag(brand)}${(state.brandActivity?.dormant || []).includes(brand.id) && brand.type !== "reference" ? ` <span class="badge muted" title="마지막 입금요청 ${h(state.brandActivity?.lastRequest?.[brand.id] || "없음")}">장기 미거래</span>` : ""}</td>
+      ${bulkCell("brands", brand.id)}<td>${codeTag(brand)}${brand.starred ? "★ " : ""}${h(brand.name)}${brandCafe24Tag(brand)}${(state.brandActivity?.dormant || []).includes(brand.id) && brand.type !== "reference" ? ` <span class="badge muted" title="마지막 입금요청 ${h(state.brandActivity?.lastRequest?.[brand.id] || "없음")}">장기 미거래</span>` : ""}</td>
       <td><span class="badge">${brand.type === "reference" ? "참고시트" : settlementLabel(brand.settlementType)}</span></td>
       <td class="num">${money.format(brand.requestCount || 0)}건</td>
       <td class="num">${brand.hasReceivable ? money.format(brand.receivableRemaining || 0) : money.format(brand.totalAmount || 0)}</td>
@@ -6375,10 +6486,11 @@ function renderPartners() {
           <button type="button" data-open-procurement-popup="partner">새 창으로 입력</button>
           ${renderBulkExcelTools("partner", "/api/partners/export")}
         </div>
+        ${renderBulkBar("partners")}
         <div class="table-wrap">
           <table class="partners-table">
-            <thead><tr><th>거래처명</th><th>상호명</th><th>담당자</th><th>발주방식</th><th>계좌</th><th>작업</th></tr></thead>
-            <tbody>${rows.map(renderPartnerRow).join("") || `<tr><td colspan="6" class="empty">등록된 거래처가 없습니다.</td></tr>`}</tbody>
+            <thead><tr>${bulkHeadCell("partners")}<th>거래처명</th><th>상호명</th><th>담당자</th><th>발주방식</th><th>계좌</th><th>작업</th></tr></thead>
+            <tbody>${rows.map(renderPartnerRow).join("") || `<tr><td colspan="7" class="empty">등록된 거래처가 없습니다.</td></tr>`}</tbody>
           </table>
         </div>
       </div>
@@ -6520,7 +6632,7 @@ function bindPartnerHub() {
 function renderPartnerRow(item) {
   return `
     <tr class="hub-go ${item.isActive === false ? "is-archived" : ""}" data-partner-hub="${item.id}" title="누르면 이 거래처와 이어진 브랜드·명세서·판매·생산비가 보입니다">
-      <td>${codeTag(item)}${h(item.name)}${item.isActive === false ? ARCHIVE_ICON : ""}${item.payoutAccountType === "virtual" ? ' <span class="pill">가상계좌</span>' : ""}<div class="row-tags">${partnerTagChips(item, state.partnerOptions)}<span class="muted" style="font-size:12px">${[item.notion?.last ? `마지막 결제 ${h(item.notion.last)}` : "", (item.aliases || []).length ? `검색 태그 ${h(item.aliases.join(", "))}` : ""].filter(Boolean).join(" · ")}</span></div></td>
+      ${bulkCell("partners", item.id)}<td>${codeTag(item)}${h(item.name)}${item.isActive === false ? ARCHIVE_ICON : ""}${item.payoutAccountType === "virtual" ? ' <span class="pill">가상계좌</span>' : ""}<div class="row-tags">${partnerTagChips(item, state.partnerOptions)}<span class="muted" style="font-size:12px">${[item.notion?.last ? `마지막 결제 ${h(item.notion.last)}` : "", (item.aliases || []).length ? `검색 태그 ${h(item.aliases.join(", "))}` : ""].filter(Boolean).join(" · ")}</span></div></td>
       <td>${h(item.businessName)}${item.businessNumber ? `<br><span class="muted" style="font-size:11px">${h(formatBizNo(item.businessNumber))}</span>` : ""}</td>
       <td>${h(item.contactName)}${item.contactPhone ? ` · ${h(item.contactPhone)}` : ""}</td>
       <td>${item.orderMethod ? tagChip(item.orderMethod) : ""}</td>
@@ -6802,10 +6914,11 @@ function renderMaterials() {
             ${pr.sellmateResult ? `<pre class="muted" style="white-space:pre-wrap;font-size:12px">${h(pr.sellmateResult)}</pre>` : ""}
           </details>` : ""}
         </div>
+        ${renderBulkBar("materials")}
         <div class="table-wrap">
           <table class="materials-table compact" data-unit="원">
-            <thead><tr>${isMat ? `<th>품목</th><th>종류</th><th>거래처</th><th>발주단위 / MOQ</th><th>기본단가</th><th>리드타임</th><th></th>` : `<th>품목</th><th>귀속</th><th data-nounit="1">재고 / 가용</th><th>위치</th><th>원가 / 셀메이트</th><th>바코드 · 카페24</th><th></th>`}</tr></thead>
-            <tbody>${rows.map((m) => renderMaterialRow(m, isMat)).join("") || `<tr><td colspan="7" class="empty">등록된 품목이 없습니다.</td></tr>`}</tbody>
+            <thead><tr>${bulkHeadCell("materials")}${isMat ? `<th>품목</th><th>종류</th><th>거래처</th><th>발주단위 / MOQ</th><th>기본단가</th><th>리드타임</th><th></th>` : `<th>품목</th><th>귀속</th><th data-nounit="1">재고 / 가용</th><th>위치</th><th>원가 / 셀메이트</th><th>바코드 · 카페24</th><th></th>`}</tr></thead>
+            <tbody>${rows.map((m) => renderMaterialRow(m, isMat)).join("") || `<tr><td colspan="8" class="empty">등록된 품목이 없습니다.</td></tr>`}</tbody>
           </table>
         </div>
       </div>
@@ -6822,7 +6935,7 @@ function renderMaterialRow(item, isMat) {
     const unit = UNIT_LABELS[item.businessUnit];
     return `
     <tr class="hub-go" data-row-edit="[data-edit-material]">
-      <td>${codeTag(item)}${h(item.itemName)}${unit ? ` <span class="pill">${unit}</span>` : ""}${item.discontinued ? ' <span class="pill" title="다시 주문하지 않는 마지막 재고">단종</span>' : ""}${item.isActive === false ? ' <span class="pill">안 씀</span>' : ""}${item.needsReview ? `<br><span class="danger-text" style="font-size:11px">⚠ 분류 확인:</span> <select class="small" data-item-reclass="${h(item.id)}"><option value="">고르기…</option><option value="product:pb">제품 PB</option><option value="product:npb">제품 NPB</option><option value="vendorProduct:">거래처 상품</option></select>` : ""}</td>
+      ${bulkCell("materials", item.id)}<td>${codeTag(item)}${h(item.itemName)}${unit ? ` <span class="pill">${unit}</span>` : ""}${item.discontinued ? ' <span class="pill" title="다시 주문하지 않는 마지막 재고">단종</span>' : ""}${item.isActive === false ? ' <span class="pill">안 씀</span>' : ""}${item.needsReview ? `<br><span class="danger-text" style="font-size:11px">⚠ 분류 확인:</span> <select class="small" data-item-reclass="${h(item.id)}"><option value="">고르기…</option><option value="product:pb">제품 PB</option><option value="product:npb">제품 NPB</option><option value="vendorProduct:">거래처 상품</option></select>` : ""}</td>
       <td>${h(OWNER_LABELS[item.owner] || "")}</td>
       <td class="num">${item.stock != null ? `${money.format(item.stock)}${item.available != null && item.available !== item.stock ? ` / ${money.format(item.available)}` : ""}` : "-"}${item.lastInbound ? `<br><span class="muted" style="font-size:11px">입고 ${h(String(item.lastInbound).slice(0, 10))}</span>` : ""}</td>
       <td>${h(item.storage || "")}</td>
@@ -6835,7 +6948,7 @@ function renderMaterialRow(item, isMat) {
   const alt = (item.altPartnerIds || []).map((id) => (state.partners || []).find((p) => p.id === id)?.name).filter(Boolean);
   return `
     <tr class="hub-go" data-row-edit="[data-edit-material]">
-      <td>${codeTag(item)}${h(item.itemName)}${item.isActive === false ? ' <span class="pill">안 씀</span>' : ""}${item.group ? `<br><span class="muted" style="font-size:11px">묶음 ${h(item.group)}</span>` : ""}${item.orderNote ? `<br><span class="muted" style="font-size:11px">⚠ ${h(item.orderNote.slice(0, 40))}${item.orderNote.length > 40 ? "…" : ""}</span>` : ""}</td>
+      ${bulkCell("materials", item.id)}<td>${codeTag(item)}${h(item.itemName)}${item.isActive === false ? ' <span class="pill">안 씀</span>' : ""}${item.group ? `<br><span class="muted" style="font-size:11px">묶음 ${h(item.group)}</span>` : ""}${item.orderNote ? `<br><span class="muted" style="font-size:11px">⚠ ${h(item.orderNote.slice(0, 40))}${item.orderNote.length > 40 ? "…" : ""}</span>` : ""}</td>
       ${isMat ? `<td>${h(MATERIAL_TYPE_LABELS[item.materialType] || "")}</td>` : ""}
       <td>${h(partner?.name || "")}${alt.length ? `<br><span class="muted" style="font-size:11px">대체 ${h(alt.join(", "))}</span>` : ""}</td>
       <td>${h(item.orderUnit || item.baseUnit || "")}${item.moq ? ` · MOQ ${money.format(item.moq)}` : ""}${item.orderMultiple ? ` · ${money.format(item.orderMultiple)}단위` : ""}</td>
@@ -7223,10 +7336,11 @@ function renderDeliveryPlaces() {
           <button type="button" data-open-procurement-popup="deliveryPlace">새 창으로 입력</button>
           ${renderBulkExcelTools("deliveryPlace", "/api/delivery-places/export")}
         </div>
+        ${renderBulkBar("deliveryPlaces")}
         <div class="table-wrap">
           <table class="delivery-places-table">
-            <thead><tr><th>납품지명</th><th>주소</th><th>담당자</th><th>작업</th></tr></thead>
-            <tbody>${rows.map(renderDeliveryPlaceRow).join("") || `<tr><td colspan="4" class="empty">등록된 납품지가 없습니다.</td></tr>`}</tbody>
+            <thead><tr>${bulkHeadCell("deliveryPlaces")}<th>납품지명</th><th>주소</th><th>담당자</th><th>작업</th></tr></thead>
+            <tbody>${rows.map(renderDeliveryPlaceRow).join("") || `<tr><td colspan="5" class="empty">등록된 납품지가 없습니다.</td></tr>`}</tbody>
           </table>
         </div>
       </div>
@@ -7241,7 +7355,7 @@ function renderDeliveryPlaces() {
 function renderDeliveryPlaceRow(item) {
   return `
     <tr class="hub-go" data-row-edit="[data-edit-delivery-place]">
-      <td>${codeTag(item)}${h(item.name)}</td>
+      ${bulkCell("deliveryPlaces", item.id)}<td>${codeTag(item)}${h(item.name)}</td>
       <td>${h(item.address)}</td>
       <td>${h(item.contactName)}${item.contactPhone ? ` · ${h(item.contactPhone)}` : ""}</td>
       <td><div class="row-actions"><button data-edit-delivery-place="${item.id}">수정</button><button data-edit-procurement-popup="deliveryPlace" data-record-id="${item.id}">새 창</button><button class="danger icon-btn" data-delete-delivery-place="${item.id}" aria-label="삭제" title="삭제">×</button></div></td>
