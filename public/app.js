@@ -16370,6 +16370,14 @@ async function loadMonthly() {
 
 const MONTHLY_FIELD_LABEL = { sales: "매출", shipping: "배송비", recovered: "회수", margin: "마진" };
 
+// 월 정산 현황 일괄 처리: 고른 곳에 적용할 액션.
+const MONTHLY_ACTIONS = [["checked:1", "확인 체크"], ["checked:0", "확인 해제"], ["invoiceRequested:1", "발행요청 체크"], ["invoiceRequested:0", "발행요청 해제"],
+  ["sent:1", "정산서 발송 체크"], ["sent:0", "정산서 발송 해제"]];
+function monthlyPicked() {
+  const ms = monthlyState();
+  if (!(ms.picked instanceof Set) || ms.pickedMonth !== ms.month) { ms.picked = new Set(); ms.pickedMonth = ms.month; }
+  return ms.picked;
+}
 function renderMonthly() {
   const ms = monthlyState();
   const head = pageHead("월 정산 현황", "입점 브랜드마다 이번 달 매출·배송비·채권 회수·마진을 보고, 확인 → 계산서 발행요청 → 정산서 발송을 체크합니다. 숫자는 입금요청에서 계산하고, 입금요청이 없는 위탁 브랜드는 직접 적습니다.");
@@ -16398,14 +16406,16 @@ function renderMonthly() {
       <div class="sales-step"><span>확인 / 정산서 발송</span><strong>${t.checked || 0} / ${t.sent || 0} <span class="muted" style="font-size:12px">(${d.rows.length}곳)</span></strong></div>
       ${t.diffs ? `<div class="sales-step"><span>시트와 다름</span><strong class="danger-text">${t.diffs}곳</strong></div>` : ""}
     </section>
-    <section class="panel"><div class="table-wrap"><table class="compact monthly-table" data-unit="원">
-      <thead><tr><th>브랜드</th><th data-nounit="1">건수</th><th>매출</th><th>배송비</th><th>회수</th><th>마진</th>${[["checked", "확인"], ["invoiceRequested", "발행요청"], ["sent", "정산서 발송"]].map(([k, l]) => `<th class="center">${l}${d.canEdit && rows.length ? `<br><input type="checkbox" data-monthly-all="${k}" title="보이는 ${rows.length}곳 모두 체크/해제" ${rows.every((r) => r[k]) ? "checked" : ""}>` : ""}</th>`).join("")}<th>메모 / 수정요청</th></tr></thead>
+    <section class="panel">${d.canEdit && monthlyPicked().size ? `<div class="bulk-bar" style="margin:12px"><b>선택한 ${monthlyPicked().size}곳</b>에
+      <select data-monthly-action>${MONTHLY_ACTIONS.map(([k, l]) => `<option value="${k}">${h(l)}</option>`).join("")}</select>
+      <button type="button" class="primary small" data-monthly-apply>적용</button><button type="button" class="ghost small" data-monthly-pick-clear>선택 해제</button></div>` : ""}<div class="table-wrap"><table class="compact monthly-table" data-unit="원">
+      <thead><tr>${d.canEdit ? `<th class="cell-check"><input type="checkbox" data-monthly-pick-all title="보이는 곳 모두 고르기/풀기" aria-label="모두 고르기" ${rows.length && rows.every((r) => monthlyPicked().has(r.brandId)) ? "checked" : ""}></th>` : ""}<th>브랜드</th><th data-nounit="1">건수</th><th>매출</th><th>배송비</th><th>회수</th><th>마진</th><th class="center">확인</th><th class="center">발행요청</th><th class="center">정산서 발송</th><th>메모 / 수정요청</th></tr></thead>
       <tbody>${rows.map((r) => `<tr>
-        <td>${r.code ? `<span class="code-tag">${h(r.code)}</span> ` : ""}${state.brands.some((b) => b.id === r.brandId) && can("brands", "view") ? `<a href="#" class="data-link" data-brand-popup="${h(r.brandId)}" title="공급사 설정 열기(여기서 고치면 공급사 설정에 그대로 반영)">${h(r.brandName)}</a>` : h(r.brandName)}<br><span class="muted" style="font-size:11px">${h(/^[a-z_]+$/.test(r.kind || "") ? settlementLabel(r.kind) : (r.kind || ""))}${(() => { const ev = EVIDENCE_TYPE_SHORT[state.brands.find((b) => b.id === r.brandId)?.evidenceType]; return ev ? ` · <b>${h(ev)}</b>` : ""; })()}${r.source === "manual" ? " · 직접 입력" : r.source === "sheet-only" ? " · 시트 값만" : ""}</span></td>
+        ${d.canEdit ? `<td class="cell-check"><input type="checkbox" data-monthly-pick="${h(r.brandId)}" ${monthlyPicked().has(r.brandId) ? "checked" : ""} aria-label="고르기"></td>` : ""}<td>${r.code ? `<span class="code-tag">${h(r.code)}</span> ` : ""}${state.brands.some((b) => b.id === r.brandId) && can("brands", "view") ? `<a href="#" class="data-link" data-brand-popup="${h(r.brandId)}" title="공급사 설정 열기(여기서 고치면 공급사 설정에 그대로 반영)">${h(r.brandName)}</a>` : h(r.brandName)}<br><span class="muted" style="font-size:11px">${h(/^[a-z_]+$/.test(r.kind || "") ? settlementLabel(r.kind) : (r.kind || ""))}${(() => { const ev = EVIDENCE_TYPE_SHORT[state.brands.find((b) => b.id === r.brandId)?.evidenceType]; return ev ? ` · <b>${h(ev)}</b>` : ""; })()}${r.source === "manual" ? " · 직접 입력" : r.source === "sheet-only" ? " · 시트 값만" : ""}</span></td>
         <td class="num">${r.count ? `<a href="#" class="data-link" data-monthly-requests="${h(r.brandId)}" title="이 달 입금요청 보기">${r.count}</a>` : ""}</td>${cell(r, "sales")}${cell(r, "shipping")}${cell(r, "recovered")}${cell(r, "margin")}
         <td class="center">${chk(r, "checked")}</td><td class="center">${chk(r, "invoiceRequested")}</td><td class="center">${chk(r, "sent")}</td>
         <td class="wrap memo-cell">${h(r.memo)}${r.fixRequest ? `<br><span class="danger-text">${h(r.fixRequest)}</span>` : ""}${d.canEdit ? ` <button class="ghost small" data-monthly-open="${h(r.brandId)}">고치기</button>` : ""}</td>
-      </tr>`).join("") || `<tr><td colspan="10" class="empty">이 달 내역이 없습니다.</td></tr>`}</tbody>
+      </tr>`).join("") || `<tr><td colspan="11" class="empty">이 달 내역이 없습니다.</td></tr>`}</tbody>
     </table></div></section>
     ${(() => {
       const r = d.rows.find((x) => x.brandId === ms.editing);
@@ -16429,18 +16439,28 @@ function bindMonthly() {
   };
   app.querySelector("[data-monthly-month]")?.addEventListener("change", (e) => { ms.month = e.target.value; ms.editing = ""; reload(); });
   app.querySelectorAll("[data-monthly-filter]").forEach((b) => b.addEventListener("click", () => { ms.filter = b.dataset.monthlyFilter; renderApp(); }));
-  // 머리글 체크: 보이는 줄 전체를 한 번에 체크/해제.
-  app.querySelectorAll("[data-monthly-all]").forEach((el) => el.addEventListener("change", async () => {
-    const key = el.dataset.monthlyAll;
-    const ids = [...app.querySelectorAll("[data-monthly-check]")].map((x) => x.dataset.monthlyCheck.split(":")).filter(([, k]) => k === key).map(([id]) => id);
-    const label = { checked: "확인", invoiceRequested: "발행요청", sent: "정산서 발송" }[key];
-    if (!confirm(`보이는 ${ids.length}곳을 모두 '${label}' ${el.checked ? "체크" : "해제"}할까요?`)) { el.checked = !el.checked; return; }
+  // 줄 고르기 → 고른 곳에 액션(확인·발행요청·정산서 발송 체크/해제).
+  const picked = monthlyPicked();
+  app.querySelectorAll("[data-monthly-pick]").forEach((el) => el.addEventListener("change", () => { if (el.checked) picked.add(el.dataset.monthlyPick); else picked.delete(el.dataset.monthlyPick); renderApp(); }));
+  app.querySelector("[data-monthly-pick-all]")?.addEventListener("change", (e) => {
+    const ids = [...app.querySelectorAll("[data-monthly-pick]")].map((x) => x.dataset.monthlyPick);
+    if (e.target.checked) ids.forEach((id) => picked.add(id)); else ids.forEach((id) => picked.delete(id));
+    renderApp();
+  });
+  app.querySelector("[data-monthly-pick-clear]")?.addEventListener("click", () => { picked.clear(); renderApp(); });
+  app.querySelector("[data-monthly-apply]")?.addEventListener("click", async () => {
+    const action = app.querySelector("[data-monthly-action]").value;
+    const [key, on] = action.split(":");
+    const label = (MONTHLY_ACTIONS.find(([k]) => k === action) || [])[1];
+    const ids = [...picked];
+    if (!ids.length || !confirm(`선택한 ${ids.length}곳에 '${label}'을(를) 적용할까요?`)) return;
     try {
-      for (const id of ids) await api(`/api/monthly/${ms.month}/${encodeURIComponent(id)}`, { method: "PUT", body: { [key]: el.checked } });
-      showToast(`${ids.length}곳을 ${el.checked ? "체크" : "해제"}했습니다.`);
+      for (const id of ids) await api(`/api/monthly/${ms.month}/${encodeURIComponent(id)}`, { method: "PUT", body: { [key]: on === "1" } });
+      showToast(`${ids.length}곳에 '${label}'을(를) 적용했습니다.`);
+      picked.clear();
     } catch (e) { showToast(e.message || "저장하지 못했습니다.", "error"); }
     await reload();
-  }));
+  });
   // 건수 → 그 달(주문일 기준) 이 브랜드의 입금요청 목록으로.
   app.querySelectorAll("[data-monthly-requests]").forEach((a) => a.addEventListener("click", (e) => {
     e.preventDefault();
