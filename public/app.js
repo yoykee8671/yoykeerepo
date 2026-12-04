@@ -997,8 +997,26 @@ function bindBulk() {
   });
 }
 
+// 가로 스크롤 상자 없이 그려진 표는 좁은 화면에서 페이지 전체를 옆으로 밀어낸다(2026-12-04 점검).
+// 스크롤 상자 안에 있지 않은 표는 그린 뒤에 가로 스크롤 상자로 감싼다.
+function wrapLooseTables() {
+  app.querySelectorAll("table").forEach((t) => {
+    if (t.classList.contains("kv") || t.closest(".table-wrap, .table-scroll-x")) return;
+    let p = t.parentElement;
+    for (let i = 0; p && i < 4; i += 1, p = p.parentElement) {
+      const o = getComputedStyle(p).overflowX;
+      if (o === "auto" || o === "scroll") return;
+    }
+    const box = document.createElement("div");
+    box.className = "table-scroll-x";
+    t.parentNode.insertBefore(box, t);
+    box.appendChild(t);
+  });
+}
+
 function renderApp() {
   renderAppInner();
+  wrapLooseTables();
   addTopSaveButtons();
   bindBulk();
   if (!isRequestPopup && !isBrandPopup && !PROCUREMENT_POPUPS[procurementPopupKind]) {
