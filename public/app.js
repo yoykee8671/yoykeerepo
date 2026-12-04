@@ -47,7 +47,7 @@ const state = {
   archivesLoaded: false,
   archives: [],
   dashboard: null,
-  filters: { q: "", statusValues: null, brandIds: null, settlementTypes: null, promotionRuleId: "", dateFrom: "", dateTo: "" },
+  filters: { q: "", statusValues: null, brandIds: null, settlementTypes: null, promotionRuleId: "", dateFrom: "", dateTo: "", dateBasis: "order", sort: null },
   filtersInitialized: false,
   editingRequest: null,
   // 입금요청 저장 직전, 정가 기준 브랜드인데 단가표에 없는 품목이 있으면 여기
@@ -872,8 +872,31 @@ function enhanceLayouts() {
   });
 }
 
+// 긴 입력칸(공급사 설정 등)은 저장 버튼이 맨 아래라 스크롤이 번거롭다(2026-12-04 사용자).
+// 화면보다 긴 폼에는 위쪽에 같은 저장 버튼을 붙이고, 스크롤해도 따라오게 한다(sticky).
+function addTopSaveButtons() {
+  app.querySelectorAll("form").forEach((form) => {
+    if (form.dataset.topSave) return;
+    const submits = [...form.querySelectorAll('button[type="submit"]')].filter((b) => b.closest("form") === form);
+    const submit = submits[submits.length - 1];
+    if (!submit || !submit.classList.contains("primary") || form.offsetHeight < 650) return;
+    form.dataset.topSave = "1";
+    const bar = document.createElement("div");
+    bar.className = "form-top-save";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "primary small";
+    btn.textContent = submit.textContent.trim() || "저장";
+    btn.disabled = submit.disabled;
+    btn.addEventListener("click", () => (form.requestSubmit ? form.requestSubmit(submit) : submit.click()));
+    bar.appendChild(btn);
+    form.prepend(bar);
+  });
+}
+
 function renderApp() {
   renderAppInner();
+  addTopSaveButtons();
   if (!isRequestPopup && !isBrandPopup && !PROCUREMENT_POPUPS[procurementPopupKind]) {
     enhanceLayouts();
     restoreScroll(currentViewKey());
@@ -1560,7 +1583,7 @@ function renderRequests() {
         <div class="panel-body">
           <div class="filters request-filters">
             <input data-filter-q placeholder="주문번호, 주문자, 브랜드 검색" value="${h(state.filters.q)}">
-            <label class="date-range">주문일 <input type="date" data-filter-date-from value="${h(state.filters.dateFrom || "")}"></label>
+            <label class="date-range"><select data-filter-date-basis aria-label="기간 기준" style="min-height:32px;padding:0 6px"><option value="order" ${state.filters.dateBasis !== "paid" ? "selected" : ""}>주문일</option><option value="paid" ${state.filters.dateBasis === "paid" ? "selected" : ""}>입금일</option></select> <input type="date" data-filter-date-from value="${h(state.filters.dateFrom || "")}"></label>
             <label class="date-range">~ <input type="date" data-filter-date-to value="${h(state.filters.dateTo || "")}"></label>
             ${state.filters.dateFrom || state.filters.dateTo ? `<button type="button" class="ghost" data-filter-date-clear>기간 초기화</button>` : ""}
             ${renderMultiFilter({
@@ -1608,7 +1631,7 @@ function renderRequests() {
           </div>
           <div class="table-wrap">
             <table class="requests-table m-cards">
-              <thead><tr><th><input type="checkbox" data-select-all-requests ${allSelected ? "checked" : ""}></th><th>작업</th><th>상태</th><th>정산유형</th><th>브랜드</th><th>주문번호</th><th>주문자</th><th>제품매출</th><th>배송비</th><th>입금액</th><th>적용 프로모션</th><th>예정일</th><th>입금일시</th><th>출고/정산</th><th>메모</th></tr></thead>
+              <thead><tr><th><input type="checkbox" data-select-all-requests ${allSelected ? "checked" : ""}></th><th>작업</th><th>상태</th><th>정산유형</th>${sortTh("brand", "브랜드")}${sortTh("orderNo", "주문번호")}<th>주문자</th><th>제품매출</th><th>배송비</th>${sortTh("amount", "입금액")}<th>적용 프로모션</th><th>예정일</th>${sortTh("paidAt", "입금일시")}<th>출고/정산</th><th>메모</th></tr></thead>
               <tbody>
                 ${rows.map(renderRequestRow).join("") || `<tr><td colspan="15" class="empty">표시할 입금요청이 없습니다.</td></tr>`}
               </tbody>
@@ -1637,14 +1660,14 @@ function filteredRequests() {
       return appliedRules.some((rule) => rule.id === state.filters.promotionRuleId) || item.promotionRuleId === state.filters.promotionRuleId;
     })
     .filter((item) => {
-      // 고객주문일 = 주문번호 앞 8자리(YYYYMMDD)
+      // 기간 기준: 주문일 = 주문번호 앞 8자리(YYYYMMDD), 입금일 = 입금완료 시각(한국 날짜).
       const from = (state.filters.dateFrom || "").replaceAll("-", "");
       const to = (state.filters.dateTo || "").replaceAll("-", "");
       if (!from && !to) return true;
-      const orderDate = String(item.orderNo || "").slice(0, 8);
-      if (!/^\d{8}$/.test(orderDate)) return false;
-      if (from && orderDate < from) return false;
-      if (to && orderDate > to) return false;
+      const day = state.filters.dateBasis === "paid" ? paidYmd(item.paidAt) : String(item.orderNo || "").slice(0, 8);
+      if (!/^\d{8}$/.test(day)) return false;
+      if (from && day < from) return false;
+      if (to && day > to) return false;
       return true;
     })
     .filter((item) => {
@@ -1655,11 +1678,35 @@ function filteredRequests() {
         .includes(q);
     })
     .sort((a, b) => {
+      // 머리글을 눌러 고른 정렬(브랜드 → 주문번호 / 주문번호 / 입금일시 / 입금액), 다시 누르면 역순.
+      const sort = state.filters.sort;
+      if (sort?.key) {
+        const dir = sort.dir === "desc" ? -1 : 1;
+        const byOrder = String(a.orderNo || "").localeCompare(String(b.orderNo || ""), "ko");
+        let c = 0;
+        if (sort.key === "brand") c = String(a.brandName || "").localeCompare(String(b.brandName || ""), "ko") || byOrder;
+        else if (sort.key === "orderNo") c = byOrder;
+        else if (sort.key === "paidAt") c = String(a.paidAt || "").localeCompare(String(b.paidAt || "")) || byOrder;
+        else if (sort.key === "amount") c = Number(a.depositAmount || 0) - Number(b.depositAmount || 0) || byOrder;
+        return c * dir;
+      }
       const aAt = a.createdAt || "";
       const bAt = b.createdAt || "";
       if (aAt !== bAt) return aAt.localeCompare(bAt);
       return String(a.orderNo || "").localeCompare(String(b.orderNo || ""), "ko");
     });
+}
+// 입금완료 시각 → 한국 날짜 YYYYMMDD
+function paidYmd(v) {
+  const s = String(v || "");
+  if (!s) return "";
+  if (s.includes("T")) return new Date(new Date(s).getTime() + 9 * 3600000).toISOString().slice(0, 10).replaceAll("-", "");
+  return s.slice(0, 10).replaceAll("-", "");
+}
+function sortTh(key, label) {
+  const sort = state.filters.sort;
+  const on = sort?.key === key;
+  return `<th><button type="button" class="th-sort ${on ? "on" : ""}" data-sort-requests="${key}" title="눌러서 정렬, 다시 누르면 역순">${label}${on ? (sort.dir === "desc" ? " ▼" : " ▲") : " ↕"}</button></th>`;
 }
 
 function renderRequestRow(item) {
@@ -4345,6 +4392,17 @@ function bindRequests() {
     state.filters.q = value;
     syncSelectedRequestIds();
   });
+  app.querySelector("[data-filter-date-basis]")?.addEventListener("change", (event) => {
+    state.filters.dateBasis = event.target.value === "paid" ? "paid" : "order";
+    syncSelectedRequestIds();
+    renderApp();
+  });
+  app.querySelectorAll("[data-sort-requests]").forEach((b) => b.addEventListener("click", () => {
+    const key = b.dataset.sortRequests;
+    const cur = state.filters.sort;
+    state.filters.sort = cur?.key === key ? (cur.dir === "asc" ? { key, dir: "desc" } : null) : { key, dir: "asc" };
+    renderApp();
+  }));
   app.querySelector("[data-filter-date-from]")?.addEventListener("change", (event) => {
     state.filters.dateFrom = event.target.value || "";
     syncSelectedRequestIds();
@@ -15993,7 +16051,7 @@ function renderMessenger() {
       <div class="panel-body">
         ${ms.error ? `<p class="error-text">${h(ms.error)}</p>` : ""}
         <div class="toolbar chip-row">${chip("unshared", "안 보낸 것", unshared.length)}${chip("all", "전체", d.notices.length)}${kindsUsed.map((k) => chip(k, d.kinds[k] || k, d.notices.filter((n) => n.kind === k).length)).join("")}</div>
-        <div class="table-wrap"><table class="compact msg-table"><thead><tr><th></th><th>시각</th><th>종류</th><th>내용</th><th>공유</th><th></th></tr></thead>
+        <div class="table-wrap"><table class="compact msg-table"><thead><tr><th class="nowrap"><input type="checkbox" data-msg-pick-all title="보이는 것 모두 고르기/풀기" aria-label="모두 고르기" ${list.length && list.every((n) => (ms.picked || []).includes(n.id)) ? "checked" : ""}></th><th>시각</th><th>종류</th><th>내용</th><th>공유</th><th></th></tr></thead>
         <tbody>${rows || `<tr><td colspan="6" class="empty">${ms.filter === "unshared" ? "안 보낸 알림이 없습니다." : "알림이 없습니다."}</td></tr>`}</tbody></table></div>
       </div></section>${settings}${writer}`;
 }
@@ -16010,6 +16068,11 @@ function bindMessenger() {
     showToast("복사했습니다. 채널톡 팀챗에 붙여 넣으세요.");
     reload();
   }));
+  app.querySelector("[data-msg-pick-all]")?.addEventListener("change", (e) => {
+    const ids = [...app.querySelectorAll("[data-msg-pick]")].map((c) => c.dataset.msgPick);
+    ms.picked = e.target.checked ? [...new Set([...(ms.picked || []), ...ids])] : (ms.picked || []).filter((x) => !ids.includes(x));
+    renderApp();
+  });
   app.querySelectorAll("[data-msg-pick]").forEach((c) => c.addEventListener("change", () => {
     const set = new Set(ms.picked || []);
     if (c.checked) set.add(c.dataset.msgPick); else set.delete(c.dataset.msgPick);
@@ -16196,10 +16259,10 @@ function renderMonthly() {
       ${t.diffs ? `<div class="sales-step"><span>시트와 다름</span><strong class="danger-text">${t.diffs}곳</strong></div>` : ""}
     </section>
     <section class="panel"><div class="table-wrap"><table class="compact monthly-table" data-unit="원">
-      <thead><tr><th>브랜드</th><th data-nounit="1">건수</th><th>매출</th><th>배송비</th><th>회수</th><th>마진</th><th class="center">확인</th><th class="center">발행요청</th><th class="center">정산서 발송</th><th>메모 / 수정요청</th></tr></thead>
+      <thead><tr><th>브랜드</th><th data-nounit="1">건수</th><th>매출</th><th>배송비</th><th>회수</th><th>마진</th>${[["checked", "확인"], ["invoiceRequested", "발행요청"], ["sent", "정산서 발송"]].map(([k, l]) => `<th class="center">${l}${d.canEdit && rows.length ? `<br><input type="checkbox" data-monthly-all="${k}" title="보이는 ${rows.length}곳 모두 체크/해제" ${rows.every((r) => r[k]) ? "checked" : ""}>` : ""}</th>`).join("")}<th>메모 / 수정요청</th></tr></thead>
       <tbody>${rows.map((r) => `<tr>
         <td>${r.code ? `<span class="code-tag">${h(r.code)}</span> ` : ""}${state.brands.some((b) => b.id === r.brandId) && can("brands", "view") ? `<a href="#" class="data-link" data-brand-popup="${h(r.brandId)}" title="공급사 설정 열기(여기서 고치면 공급사 설정에 그대로 반영)">${h(r.brandName)}</a>` : h(r.brandName)}<br><span class="muted" style="font-size:11px">${h(/^[a-z_]+$/.test(r.kind || "") ? settlementLabel(r.kind) : (r.kind || ""))}${(() => { const ev = EVIDENCE_TYPE_SHORT[state.brands.find((b) => b.id === r.brandId)?.evidenceType]; return ev ? ` · <b>${h(ev)}</b>` : ""; })()}${r.source === "manual" ? " · 직접 입력" : r.source === "sheet-only" ? " · 시트 값만" : ""}</span></td>
-        <td class="num">${r.count || ""}</td>${cell(r, "sales")}${cell(r, "shipping")}${cell(r, "recovered")}${cell(r, "margin")}
+        <td class="num">${r.count ? `<a href="#" class="data-link" data-monthly-requests="${h(r.brandId)}" title="이 달 입금요청 보기">${r.count}</a>` : ""}</td>${cell(r, "sales")}${cell(r, "shipping")}${cell(r, "recovered")}${cell(r, "margin")}
         <td class="center">${chk(r, "checked")}</td><td class="center">${chk(r, "invoiceRequested")}</td><td class="center">${chk(r, "sent")}</td>
         <td class="wrap memo-cell">${h(r.memo)}${r.fixRequest ? `<br><span class="danger-text">${h(r.fixRequest)}</span>` : ""}${d.canEdit ? ` <button class="ghost small" data-monthly-open="${h(r.brandId)}">고치기</button>` : ""}</td>
       </tr>`).join("") || `<tr><td colspan="10" class="empty">이 달 내역이 없습니다.</td></tr>`}</tbody>
@@ -16226,6 +16289,32 @@ function bindMonthly() {
   };
   app.querySelector("[data-monthly-month]")?.addEventListener("change", (e) => { ms.month = e.target.value; ms.editing = ""; reload(); });
   app.querySelectorAll("[data-monthly-filter]").forEach((b) => b.addEventListener("click", () => { ms.filter = b.dataset.monthlyFilter; renderApp(); }));
+  // 머리글 체크: 보이는 줄 전체를 한 번에 체크/해제.
+  app.querySelectorAll("[data-monthly-all]").forEach((el) => el.addEventListener("change", async () => {
+    const key = el.dataset.monthlyAll;
+    const ids = [...app.querySelectorAll("[data-monthly-check]")].map((x) => x.dataset.monthlyCheck.split(":")).filter(([, k]) => k === key).map(([id]) => id);
+    const label = { checked: "확인", invoiceRequested: "발행요청", sent: "정산서 발송" }[key];
+    if (!confirm(`보이는 ${ids.length}곳을 모두 '${label}' ${el.checked ? "체크" : "해제"}할까요?`)) { el.checked = !el.checked; return; }
+    try {
+      for (const id of ids) await api(`/api/monthly/${ms.month}/${encodeURIComponent(id)}`, { method: "PUT", body: { [key]: el.checked } });
+      showToast(`${ids.length}곳을 ${el.checked ? "체크" : "해제"}했습니다.`);
+    } catch (e) { showToast(e.message || "저장하지 못했습니다.", "error"); }
+    await reload();
+  }));
+  // 건수 → 그 달(주문일 기준) 이 브랜드의 입금요청 목록으로.
+  app.querySelectorAll("[data-monthly-requests]").forEach((a) => a.addEventListener("click", (e) => {
+    e.preventDefault();
+    const [y, m] = ms.month.split("-").map(Number);
+    const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    Object.assign(state.filters, {
+      q: "", brandIds: [a.dataset.monthlyRequests], statusValues: ["pending", "await_deposit", "consignment_unpaid", "paid", "hold", "error"],
+      settlementTypes: ["prepay_debt", "prepay_fee", "prepay_supply", "consignment", "direct_purchase"], promotionRuleId: "",
+      dateBasis: "order", dateFrom: `${ms.month}-01`, dateTo: `${ms.month}-${String(last).padStart(2, "0")}`, sort: { key: "orderNo", dir: "asc" }
+    });
+    state.tab = "requests";
+    clearEditing();
+    renderApp();
+  }));
   app.querySelectorAll("[data-monthly-check]").forEach((el) => el.addEventListener("change", () => {
     const [brandId, key] = el.dataset.monthlyCheck.split(":");
     put(brandId, { [key]: el.checked });
