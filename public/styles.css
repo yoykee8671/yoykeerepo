@@ -3201,3 +3201,18 @@ tbody tr:hover td.sticky, .requests-table tbody tr:hover td:nth-child(-n+2) { ba
 .guide-fig figcaption { font-size: 12px; color: var(--muted); margin-top: 4px; }
 .guide-note { margin: 8px 0; }
 .guide-link { margin-right: 4px; }
+
+/* 버튼은 버튼처럼(2026-12-04 사용자): 글자만 보이던 버튼(목록 줄 버튼·ghost)에 배경을 준다. */
+button.ghost,
+.row-actions button:not(.primary):not(.danger):not(.active) {
+  background: var(--grey100);
+  color: var(--grey700);
+  border: 1px solid var(--grey200, #e5e8eb);
+}
+button.ghost:hover,
+.row-actions button:not(.primary):not(.danger):not(.active):hover {
+  background: var(--grey200);
+  color: var(--grey900);
+}
+.row-actions button.danger { background: #fff0f1; color: var(--red); border: 1px solid #ffd9dd; }
+.row-actions button.danger:hover { background: #ffe0e3; color: var(--red); }
