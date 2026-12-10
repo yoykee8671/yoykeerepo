@@ -3263,3 +3263,8 @@ summary, .code-tag, .form-unfold, .form-fold, .npb-subtab, .th-sort, .file-butto
 /* 우편번호 + 주소: 우편번호는 좁게, 주소는 남은 폭 전부. */
 .zip-address { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 6px; }
 .zip-address input { min-width: 0; }
+
+/* 명세서·발주서 목록: 골라서 한 번에 처리하는 버튼 줄. */
+.list-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.doc-bulk { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; }
+.doc-bulk button { white-space: nowrap; }

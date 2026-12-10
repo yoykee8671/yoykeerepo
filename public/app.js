@@ -848,11 +848,14 @@ function restoreScroll(view) {
 // 화면별로 펼쳐 둔 것은 이 브라우저에 기억한다.
 function formPrefs() {
   // 2026-12-07 사용자: 모든 목록은 기본으로 입력칸을 접어 표가 넓게 보이게. 예전 저장값(formCollapsed)은 한 번 새로 시작.
-  if (!state.formPrefs) { try { state.formPrefs = JSON.parse(localStorage.getItem("formCollapsedV2") || "{}"); } catch { state.formPrefs = {}; } }
+  // 2026-12-10 사용자: 작성칸은 늘 접힌 채로 시작하고 [열기]/새로 만들기로 연다. 펼친 상태는 기억하지 않는다
+  // (같은 화면 안에서 다시 그릴 때만 유지, 다른 화면으로 옮기면 다시 접힘).
+  if (!state.formPrefs) state.formPrefs = {};
   return state.formPrefs;
 }
 function enhanceLayouts() {
   const view = currentViewKey();
+  if (state.formPrefsView !== view) { state.formPrefs = {}; state.formPrefsView = view; }
   app.querySelectorAll(".main section.layout:not(.single)").forEach((layout, i) => {
     const [list, side] = layout.children;
     if (!list || !side || layout.children.length !== 2 || !side.querySelector("form")) return;
@@ -862,7 +865,7 @@ function enhanceLayouts() {
     const collapsed = !editing && (pref ?? true);
     layout.classList.add("layout-collapsible");
     layout.classList.toggle("form-collapsed", collapsed);
-    const set = (v) => { formPrefs()[key] = v; try { localStorage.setItem("formCollapsedV2", JSON.stringify(formPrefs())); } catch {} };
+    const set = (v) => { formPrefs()[key] = v; };
     const sideHead = side.querySelector(".panel-head");
     if (sideHead && !editing) {
       const close = document.createElement("button");
@@ -1576,7 +1579,7 @@ function bindTodo() {
     const [tab, sub, filter] = b.dataset.todoGo.split(":");
     state.tab = tab;
     if (tab === "trade") tradeState();
-    if (sub === "sales" && filter) { const ss = salesState(); ss.view = "orders"; ss.filter = filter; ss.selectedId = ""; }
+    if (sub === "sales" && filter) { const ss = salesState(); ss.selectedId = ""; if (filter === "invoices") { ss.view = "invoices"; ss.invoices = null; } else { ss.view = "orders"; ss.filter = filter; } }
     const conf = TAB_SUBMENUS[tab];
     if (sub && conf) state[conf.stateKey].screen = sub;
     state.todo = null;
@@ -7652,6 +7655,289 @@ function bindDeliveryPlaces() {
   });
 }
 
+// ---- 명세서·발주서 목록: 골라서 한 번에(2026-12-10 사용자) -----------------------------
+const docPicked = () => (state.procurement.pickedDocs ||= []);
+const docInvoice = (po) => po?.invoice || null;
+const isMoneyIn = (po) => ["statement", "invoice"].includes(po?.docType);
+function renderDocBulkBar(rows) {
+  const picked = docPicked().filter((id) => rows.some((r) => r.id === id));
+  const n = picked.length;
+  const dis = n ? "" : "disabled";
+  return `<span class="doc-bulk">
+    <span class="muted">${n ? `${n}건 선택` : "골라서 한 번에:"}</span>
+    <button data-doc-bulk="request" ${dis}>입금요청 생성</button>
+    <button data-doc-bulk="team" ${dis}>팀챗 전송</button>
+    <button data-doc-bulk="invoice" ${dis}>계산서 발행요청</button>
+    <button data-doc-bulk="pdf" ${dis}>PDF 목록</button>
+    <button data-doc-bulk="xlsx" ${dis}>엑셀 목록</button>
+    <button class="danger" data-doc-bulk="delete" ${dis}>삭제</button>
+  </span>`;
+}
+// 입금요청은 브랜드가 있어야 만들어진다 — 문서마다 브랜드를 고르게 한다(품목 이름에 브랜드 이름이 있으면 미리 골라 둠).
+function docGuessBrand(po) {
+  const names = (po.lineItems || []).map((l) => l.itemName || "").join(" ");
+  const brands = (state.brands || []).filter((b) => b.isActive !== false && b.name);
+  const hit = brands.filter((b) => names.includes(b.name)).sort((a, b) => b.name.length - a.name.length)[0];
+  if (hit) return hit.id;
+  try { return localStorage.getItem("docRequestBrand") || ""; } catch { return ""; }
+}
+function renderDocRequestsModal() {
+  const m = state.procurement.docRequests;
+  const docs = m.ids.map((id) => (state.purchaseOrders || []).find((p) => p.id === id)).filter(Boolean);
+  const existing = new Set((state.requests || []).map((r) => r.orderNo));
+  const brands = (state.brands || []).filter((b) => b.isActive !== false);
+  const rows = docs.map((po) => {
+    const partner = (state.partners || []).find((p) => p.id === po.partnerId);
+    const skip = !isMoneyIn(po) ? "발주서·견적서는 입금요청 대상이 아님" : existing.has(po.docNo) ? "이미 입금요청 있음" : "";
+    return `<tr class="${skip ? "muted" : ""}"><td>${h(po.docNo)}</td><td>${h(partner?.name || "")}</td><td class="num">${money.format(po.total || 0)}</td>
+      <td>${skip ? h(skip) : `<select data-docreq-brand="${h(po.id)}"><option value="">브랜드 선택</option>${brands.map((b) => `<option value="${h(b.id)}" ${m.brand[po.id] === b.id ? "selected" : ""}>${h(b.name)}</option>`).join("")}</select>`}</td></tr>`;
+  }).join("");
+  return v2Modal(`<div class="panel-head"><h2>입금요청 한 번에 만들기</h2><button data-docreq-close>닫기</button></div>
+    <div class="panel-body">
+      <p class="muted" style="font-size:12px">문서번호가 주문번호, 거래처가 주문자, 합계가 입금액으로 들어갑니다. 입금요청은 브랜드가 있어야 만들어져요.</p>
+      <div class="table-wrap"><table class="compact"><thead><tr><th>문서</th><th>거래처</th><th class="num">입금액</th><th>브랜드</th></tr></thead><tbody>${rows}</tbody></table></div>
+      <div class="toolbar" style="margin-top:12px"><button class="primary" data-docreq-save>입금요청 만들기</button></div>
+    </div>`, "data-docreq-close");
+}
+async function downloadFrom(url, fallbackName) {
+  const res = await fetch(url, { credentials: "same-origin" });
+  if (!res.ok) { const err = await res.json().catch(() => ({})); throw new Error(err.error || "파일을 만들지 못했습니다."); }
+  const name = decodeURIComponent((res.headers.get("content-disposition") || "").match(/filename\*=UTF-8''([^;]+)/i)?.[1] || "") || fallbackName;
+  const href = URL.createObjectURL(await res.blob());
+  const a = document.createElement("a");
+  a.href = href; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+  URL.revokeObjectURL(href);
+}
+function bindDocBulk() {
+  const pr = state.procurement;
+  app.querySelectorAll("[data-doc-pick]").forEach((cb) => cb.addEventListener("change", () => {
+    const set = new Set(docPicked());
+    if (cb.checked) set.add(cb.dataset.docPick); else set.delete(cb.dataset.docPick);
+    pr.pickedDocs = [...set];
+    renderApp();
+  }));
+  app.querySelector("[data-doc-pick-all]")?.addEventListener("change", (e) => {
+    pr.pickedDocs = e.target.checked ? [...app.querySelectorAll("[data-doc-pick]")].map((cb) => cb.dataset.docPick) : [];
+    renderApp();
+  });
+  app.querySelectorAll("[data-doc-bulk]").forEach((b) => b.addEventListener("click", async () => {
+    const visible = new Set([...app.querySelectorAll("[data-doc-pick]")].map((cb) => cb.dataset.docPick));
+    const ids = docPicked().filter((id) => visible.has(id));
+    if (!ids.length) return;
+    const docs = ids.map((id) => (state.purchaseOrders || []).find((p) => p.id === id)).filter(Boolean);
+    const act = b.dataset.docBulk;
+    try {
+      if (act === "pdf" || act === "xlsx") {
+        showToast(act === "pdf" ? "PDF를 만드는 중이에요…" : "엑셀을 만드는 중이에요…");
+        await downloadFrom(`/api/purchase-orders/list.${act}?ids=${encodeURIComponent(ids.join(","))}`, `문서목록.${act}`);
+      } else if (act === "team") {
+        if (!confirm(`고른 ${docs.length}건을 팀챗(alert 방)으로 보낼까요?`)) return;
+        const r = await api("/api/purchase-orders/team-send", { method: "POST", body: { ids } });
+        showToast(`${r.count}건을 팀챗으로 보냈습니다.`);
+      } else if (act === "invoice") {
+        const targets = docs.filter(isMoneyIn).map((d) => `doc:${d.id}`);
+        if (!targets.length) { showToast("계산서는 거래명세서·청구서만 요청할 수 있어요.", "error"); return; }
+        openInvoiceModal(targets);
+      } else if (act === "request") {
+        pr.docRequests = { ids, brand: Object.fromEntries(docs.map((d) => [d.id, docGuessBrand(d)])) };
+        renderApp();
+      } else if (act === "delete") {
+        const withOrder = docs.filter((d) => d.salesOrderCode);
+        if (!confirm(`고른 ${docs.length}건(${docs.map((d) => d.docNo).slice(0, 5).join(", ")}${docs.length > 5 ? " …" : ""})을 삭제할까요? 되돌릴 수 없습니다.${withOrder.length ? `\n판매 주문으로 만든 명세서 ${withOrder.length}건은 주문과의 연결도 끊어집니다.` : ""}`)) return;
+        let done = 0;
+        for (const d of docs) { await api(`/api/purchase-orders/${d.id}`, { method: "DELETE" }); done += 1; }
+        pr.pickedDocs = [];
+        showToast(`${done}건을 삭제했습니다.`);
+        await refreshAndRender();
+      }
+    } catch (error) { showToast(error.message || "처리하지 못했습니다.", "error"); }
+  }));
+  if (pr.docRequests) {
+    bindV2Modal();
+    app.querySelector("[data-docreq-close]")?.addEventListener("click", () => { pr.docRequests = null; renderApp(); });
+    app.querySelectorAll("[data-docreq-brand]").forEach((sel) => sel.addEventListener("change", () => { pr.docRequests.brand[sel.dataset.docreqBrand] = sel.value; }));
+    app.querySelector("[data-docreq-save]")?.addEventListener("click", async () => {
+      const m = pr.docRequests;
+      const selects = [...app.querySelectorAll("[data-docreq-brand]")];
+      if (!selects.length) { showToast("만들 입금요청이 없습니다.", "error"); return; }
+      if (selects.some((sel) => !sel.value)) { showToast("브랜드를 모두 골라 주세요.", "error"); return; }
+      let made = 0;
+      try {
+        for (const sel of selects) {
+          const po = (state.purchaseOrders || []).find((p) => p.id === sel.dataset.docreqBrand);
+          const partner = (state.partners || []).find((p) => p.id === po.partnerId);
+          await api("/api/requests", { method: "POST", body: {
+            brandId: sel.value, orderNo: po.docNo, customerName: partner?.name || partner?.businessName || "",
+            quantity: (po.lineItems || []).reduce((t, l) => t + Number(l.quantity || 0), 0),
+            depositAmount: po.total || 0, productSalesAmount: po.total || 0,
+            notes: `${TRADE_DOC_LABELS[po.docType] || ""} ${po.docNo} 금액 기준으로 생성(일괄)` } });
+          made += 1;
+          try { localStorage.setItem("docRequestBrand", sel.value); } catch { /* 기억 못 해도 됨 */ }
+        }
+        pr.docRequests = null;
+        showToast(`입금요청 ${made}건을 만들었습니다.`);
+        await refreshAndRender();
+      } catch (error) { showToast(`${made}건 만든 뒤 멈췄습니다: ${error.message}`, "error"); }
+    });
+  }
+}
+
+// ---- 계산서 발행 요청(판매 주문·명세서 공통) --------------------------------------------
+function openInvoiceModal(targets) {
+  state.invoiceModal = { targets, loading: true };
+  renderApp();
+  api("/api/invoice-requests").then((r) => { Object.assign(state.invoiceModal || {}, { meta: r, loading: false }); renderApp(); })
+    .catch((e) => { state.invoiceModal = null; showToast(e.message, "error"); renderApp(); });
+}
+function invoiceTargetInfo(key) {
+  const [src, id] = key.split(":");
+  if (src === "sales") {
+    const o = (salesState().list || []).find((x) => x.id === id);
+    return o ? { label: `${o.code} · ${o.partnerName}`, total: o.total, partnerId: o.partnerId, dueDate: o.dueDate || "" } : null;
+  }
+  const d = (state.purchaseOrders || []).find((x) => x.id === id);
+  const p = d && (state.partners || []).find((x) => x.id === d.partnerId);
+  return d ? { label: `${d.docNo} · ${p?.name || ""}`, total: d.total, partnerId: d.partnerId, dueDate: d.dueDate || "" } : null;
+}
+function renderInvoiceModal() {
+  const m = state.invoiceModal;
+  if (!m) return "";
+  if (m.loading) return v2Modal(`<div class="panel-head"><h2>계산서 발행요청</h2><button data-invm-close>닫기</button></div><div class="panel-body"><p class="muted">불러오는 중…</p></div>`, "data-invm-close");
+  const info = m.targets.map(invoiceTargetInfo).filter(Boolean);
+  const single = info.length === 1;
+  const partner = single ? (state.partners || []).find((p) => p.id === info[0].partnerId) : null;
+  const today = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+  const total = info.reduce((t, x) => t + Number(x.total || 0), 0);
+  return v2Modal(`<div class="panel-head"><h2>계산서 발행요청 ${info.length}건</h2><button data-invm-close>닫기</button></div>
+    <div class="panel-body">
+      <p class="muted" style="font-size:12px">${info.slice(0, 6).map((x) => h(x.label)).join(" · ")}${info.length > 6 ? ` 외 ${info.length - 6}건` : ""} — 합계 ${money.format(total)}원</p>
+      <form class="form-grid" data-invm-form>
+        <div class="field two"><div><label>종류</label><select name="type">${(m.meta.types || []).map((t) => `<option>${h(t)}</option>`).join("")}</select></div>
+          <div><label>발행 담당자</label><select name="assigneeId"><option value="">지정 안 함</option>${(m.meta.assignees || []).map((a) => `<option value="${h(a.id)}" ${a.id === m.meta.assigneeId ? "selected" : ""}>${h(a.name)}</option>`).join("")}</select></div></div>
+        <div class="field two"><div><label>발행일 <span class="muted" style="font-weight:400">(계산서 작성일자)</span></label><input type="date" name="issueDate" value="${today}" required></div>
+          <div><label>입금기한 <span class="muted" style="font-weight:400">(돈 받을 날 — 발행일과 따로)</span></label><input type="date" name="dueDate" value="${h(single ? info[0].dueDate : "")}"></div></div>
+        ${single ? `<div class="field"><label>발행 이메일</label><input name="email" value="${h(partner?.invoiceEmail || "")}"></div>` : `<p class="muted" style="font-size:12px">발행 이메일은 거래처마다 등록된 주소로 들어가요.</p>`}
+        <div class="field"><label>발행 내용 (필요할 때)</label><input name="content"></div>
+        <div data-invm-team>${teamSendControls("invoice")}</div>
+        <div class="toolbar"><button class="primary" type="submit">요청하기</button></div>
+      </form>
+    </div>`, "data-invm-close");
+}
+function bindInvoiceModal() {
+  app.querySelectorAll("[data-invoice-open]").forEach((b) => b.addEventListener("click", () => openInvoiceModal([b.dataset.invoiceOpen])));
+  const m = state.invoiceModal;
+  if (!m) return;
+  bindV2Modal();
+  app.querySelector("[data-invm-close]")?.addEventListener("click", () => { state.invoiceModal = null; renderApp(); });
+  app.querySelector("[data-invm-form]")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const body = { ...formObject(e.currentTarget), targets: m.targets, ...readTeamSend(app.querySelector("[data-invm-team]")) };
+    try {
+      const r = await api("/api/invoice-requests", { method: "POST", body });
+      state.invoiceModal = null;
+      salesState().picked = [];
+      state.procurement.pickedDocs = [];
+      showToast(`계산서 발행요청 ${r.count}건을 보냈습니다.${(r.skipped || []).length ? ` 이미 발행 완료된 ${r.skipped.length}건(${r.skipped.join(", ")})은 뺐어요.` : ""}`);
+      const ss = salesState();
+      ss.invoices = null;
+      if (ss.list) await loadSales();
+      state.purchaseOrders = (await api("/api/purchase-orders")).purchaseOrders;
+      renderApp();
+    } catch (error) { showToast(error.message || "요청하지 못했습니다.", "error"); }
+  });
+}
+
+// ---- 계산서 발행 화면(담당자) ------------------------------------------------------------
+function renderInvoiceList() {
+  const ss = salesState();
+  const head = pageHead("판매", "계산서 발행 요청을 모아 봅니다. 발행한 뒤 골라서 '발행 완료'를 누르세요.") + salesViewNav(ss);
+  const d = ss.invoices;
+  if (!d) return `${head}<section class="panel"><div class="panel-body"><p class="muted">불러오는 중…</p></div></section>`;
+  const f = ss.invoiceFilter || "wait";
+  const rows = d.rows.filter((r) => f === "all" || (f === "wait" ? r.status === "requested" : r.status === "issued"));
+  const picked = (ss.invoicePicked || []).filter((k) => rows.some((r) => r.key === k));
+  const sum = (k) => rows.reduce((t, r) => t + Number(r[k] || 0), 0);
+  const wait = d.rows.filter((r) => r.status === "requested").length;
+  return `${head}
+    <section class="panel">
+      <div class="panel-head">
+        <div class="npb-subnav" style="margin:0">${[["wait", `대기 ${wait}`], ["done", "발행 완료"], ["all", "전체"]].map(([k, l]) => `<button class="npb-subtab ${f === k ? "active" : ""}" data-inv-filter="${k}">${l}</button>`).join("")}</div>
+        <div class="toolbar">
+          ${d.canIssue ? `<label class="muted" style="font-size:12px">발행일 <input type="date" data-inv-issue-date title="비우면 요청한 발행일로"></label><button class="primary" data-inv-act="issue" ${picked.length ? "" : "disabled"}>발행 완료${picked.length ? ` (${picked.length}건)` : ""}</button>` : ""}
+          ${d.canRequest ? `<button data-inv-act="cancel" ${picked.length ? "" : "disabled"}>요청 취소</button>` : ""}
+        </div>
+      </div>
+      <div class="table-wrap"><table class="compact" data-unit="원">
+        <thead><tr><th><input type="checkbox" data-inv-pick-all ${rows.length && rows.every((r) => picked.includes(r.key)) ? "checked" : ""} aria-label="모두 고르기"></th>
+          <th>요청</th><th>발행일</th><th>거래처</th><th>종류</th><th>이메일·내용</th><th class="num">공급가</th><th class="num">세액</th><th class="num">합계</th><th>입금기한</th><th>담당</th><th>상태</th><th>원본</th></tr></thead>
+        <tbody>${rows.map((r) => `<tr>
+          <td><input type="checkbox" data-inv-pick="${h(r.key)}" ${picked.includes(r.key) ? "checked" : ""} aria-label="고르기"></td>
+          <td>${h(String(r.requestedAt || "").slice(5, 10).replace("-", "/"))}<br><span class="muted" style="font-size:11px">${h(r.requestedBy || "")}</span></td>
+          <td>${h(r.issueDate || "-")}</td>
+          <td>${h(r.partnerName)}${r.businessNumber ? `<br><span class="muted" style="font-size:11px">${h(r.businessNumber)}</span>` : ""}</td>
+          <td>${h(r.type)}</td>
+          <td class="wrap">${h(r.email || "")}${r.content ? `<br><span class="muted" style="font-size:11px">${h(r.content)}</span>` : ""}</td>
+          <td class="num">${money.format(r.subtotal)}</td><td class="num">${money.format(r.vat)}</td><td class="num"><strong>${money.format(r.total)}</strong></td>
+          <td>${h(r.dueDate || "")}</td><td>${h(r.assigneeName || "")}</td>
+          <td><span class="badge ${r.status === "issued" ? "ok" : "warn"}">${r.status === "issued" ? `발행 ${h(String(r.issuedAt || "").slice(5))}` : "대기"}</span></td>
+          <td>${r.source === "sales" ? `<button class="small" data-inv-go-sales="${h(r.id)}">${h(r.code)}</button>` : ""}${r.docNo ? ` <button class="small" data-goto-doc-no="${h(r.docNo)}">${h(r.docNo)}</button>` : ""}</td></tr>`).join("") || `<tr><td colspan="13" class="empty">해당하는 요청이 없습니다.</td></tr>`}</tbody>
+        <tfoot><tr><th></th><th colspan="5">합계 ${rows.length}건</th><th class="num">${money.format(sum("subtotal"))}</th><th class="num">${money.format(sum("vat"))}</th><th class="num">${money.format(sum("total"))}</th><th colspan="4"></th></tr></tfoot>
+      </table></div>
+    </section>`;
+}
+function bindInvoiceList() {
+  const ss = salesState();
+  if (!ss.invoices && !ss.invoicesLoading) {
+    ss.invoicesLoading = true;
+    api("/api/invoice-requests").then((r) => { ss.invoices = r; }).catch((e) => { ss.invoices = { rows: [] }; showToast(e.message, "error"); })
+      .finally(() => { ss.invoicesLoading = false; renderApp(); });
+    return;
+  }
+  app.querySelectorAll("[data-inv-filter]").forEach((b) => b.addEventListener("click", () => { ss.invoiceFilter = b.dataset.invFilter; ss.invoicePicked = []; renderApp(); }));
+  app.querySelectorAll("[data-inv-pick]").forEach((cb) => cb.addEventListener("change", () => {
+    const set = new Set(ss.invoicePicked || []);
+    if (cb.checked) set.add(cb.dataset.invPick); else set.delete(cb.dataset.invPick);
+    ss.invoicePicked = [...set];
+    renderApp();
+  }));
+  app.querySelector("[data-inv-pick-all]")?.addEventListener("change", (e) => {
+    ss.invoicePicked = e.target.checked ? [...app.querySelectorAll("[data-inv-pick]")].map((cb) => cb.dataset.invPick) : [];
+    renderApp();
+  });
+  app.querySelectorAll("[data-inv-act]").forEach((b) => b.addEventListener("click", async () => {
+    const targets = ss.invoicePicked || [];
+    if (!targets.length) return;
+    const act = b.dataset.invAct;
+    if (act === "cancel" && !confirm(`고른 ${targets.length}건의 계산서 요청을 취소할까요? (발행 완료된 건은 그대로 둡니다)`)) return;
+    try {
+      const r = await api(`/api/invoice-requests/${act}`, { method: "POST", body: { targets, date: app.querySelector("[data-inv-issue-date]")?.value || "" } });
+      showToast(act === "issue" ? `${r.count}건을 발행 완료로 처리했습니다.` : `${r.count}건의 요청을 취소했습니다.`);
+      ss.invoicePicked = [];
+      ss.invoices = await api("/api/invoice-requests");
+      if (ss.list) await loadSales();
+      renderApp();
+    } catch (error) { showToast(error.message || "처리하지 못했습니다.", "error"); }
+  }));
+  app.querySelectorAll("[data-inv-go-sales]").forEach((b) => b.addEventListener("click", () => { ss.view = "orders"; ss.filter = "all"; ss.selectedId = b.dataset.invGoSales; renderApp(); }));
+  bindGotoDoc();
+}
+// 판매 주문·계산서 화면에서 명세서로 바로 가기: 명세서·발주서 화면에서 미리보기를 연다.
+function gotoDoc(id) {
+  const t = tradeState();
+  t.screen = "orders";
+  state.procurement.docTypeFilter = "";
+  state.procurement.previewPurchaseOrder = id;
+  window.scrollTo(0, 0);
+  renderApp();
+}
+function bindGotoDoc() {
+  app.querySelectorAll("[data-goto-doc]").forEach((b) => b.addEventListener("click", () => gotoDoc(b.dataset.gotoDoc)));
+  app.querySelectorAll("[data-goto-doc-no]").forEach((b) => b.addEventListener("click", () => {
+    const d = (state.purchaseOrders || []).find((x) => x.docNo === b.dataset.gotoDocNo);
+    if (d) gotoDoc(d.id); else showToast("명세서를 찾을 수 없어요.", "error");
+  }));
+}
+
 function renderPurchaseOrders() {
   const filter = state.procurement.docTypeFilter || "";
   const all = (state.purchaseOrders || []).slice()
@@ -7679,11 +7965,12 @@ function renderPurchaseOrders() {
         <div class="panel-head"><h2>${filter ? `${TRADE_DOC_LABELS[filter]} 목록` : "발행 문서 목록"}</h2><span class="muted">${money.format(rows.length)}건</span></div>
         <div class="panel-body list-actions">
           <button class="primary" data-new-purchase-order>새 ${formLabel}</button>
+          ${renderDocBulkBar(rows)}
         </div>
         <div class="table-wrap">
           <table class="purchase-orders-table m-cards">
-            <thead><tr><th>문서번호</th><th>양식</th><th>거래처</th><th>일자</th><th>상태</th><th>합계</th><th>작업</th></tr></thead>
-            <tbody>${rows.map(renderPurchaseOrderRow).join("") || `<tr><td colspan="7" class="empty">등록된 문서가 없습니다.</td></tr>`}</tbody>
+            <thead><tr><th><input type="checkbox" data-doc-pick-all aria-label="모두 고르기" ${rows.length && rows.every((r) => docPicked().includes(r.id)) ? "checked" : ""}></th><th>문서번호</th><th>양식</th><th>거래처</th><th>일자</th><th>상태</th><th>합계</th><th>작업</th></tr></thead>
+            <tbody>${rows.map(renderPurchaseOrderRow).join("") || `<tr><td colspan="8" class="empty">등록된 문서가 없습니다.</td></tr>`}</tbody>
           </table>
         </div>
       </div>
@@ -7695,6 +7982,8 @@ function renderPurchaseOrders() {
     ${state.procurement.previewPurchaseOrder ? renderPurchaseOrderPreviewOverlay(state.procurement.previewPurchaseOrder) : ""}
     ${state.procurement.poConfirm ? renderPoConfirm() : ""}
     ${state.receipts?.open ? renderReceiptsModal() : ""}
+    ${renderInvoiceModal()}
+    ${state.procurement.docRequests ? renderDocRequestsModal() : ""}
   `;
 }
 
@@ -7942,6 +8231,7 @@ function renderPurchaseOrderPreviewOverlay(poId) {
           <strong>${h(docLabel)} 미리보기 · ${h(po.docNo)}</strong>
           <div>
             ${canHandoffToRequest ? `<button type="button" data-po-to-request="${po.id}">입금요청 생성</button>` : ""}
+            ${canHandoffToRequest ? (docInvoice(po)?.requestedAt ? `<span class="badge ${docInvoice(po).status === "issued" ? "muted" : "warn"}">계산서 ${docInvoice(po).status === "issued" ? "발행 완료" : "요청됨"}</span>` : `<button type="button" data-invoice-open="doc:${po.id}">계산서 발행요청</button>`) : ""}
             <button class="primary" type="button" data-po-pdf="${po.id}">PDF 다운로드</button>
             <a href="/api/purchase-orders/${po.id}/excel"><button type="button">엑셀 다운로드</button></a>
             <button type="button" data-close-po-preview>닫기</button>
@@ -8039,12 +8329,13 @@ function renderPurchaseOrderRow(item) {
   const partner = (state.partners || []).find((p) => p.id === item.partnerId);
   return `
     <tr>
-      <td class="m-sub"><span class="code-tag">${h(item.docNo)}</span></td>
+      <td><input type="checkbox" data-doc-pick="${h(item.id)}" ${docPicked().includes(item.id) ? "checked" : ""} aria-label="고르기"></td>
+      <td class="m-sub"><span class="code-tag">${h(item.docNo)}</span>${item.salesOrderCode ? `<br><span class="muted" style="font-size:11px">판매 ${h(item.salesOrderCode)}</span>` : ""}</td>
       <td class="m-hide">${h(TRADE_DOC_LABELS[item.docType || "purchase_order"] || "발주서")}</td>
       <td class="m-title">${h(partner?.name || "")}</td>
       <td class="m-sub">${h(item.orderDate)}${item.dueDate ? `<br><span class="muted" style="font-size:11px">${h(tradeDocMeta(item.docType).dueLabel)} ${h(item.dueDate)}</span>` : ""}</td>
       <td class="m-status"><span class="pill po-st-${h(item.status)}">${PO_STATUS_LABELS[item.status] || item.status}</span></td>
-      <td class="num m-amount"><strong>${money.format(item.total)}원</strong><br><span class="muted" style="font-size:11px">공급가 ${money.format(Number(item.subtotal || 0))} · 부가세 ${money.format(Number(item.vat || 0))}</span>${poPayBadges(item)}${poReceiptBadge(item)}</td>
+      <td class="num m-amount"><strong>${money.format(item.total)}원</strong><br><span class="muted" style="font-size:11px">공급가 ${money.format(Number(item.subtotal || 0))} · 부가세 ${money.format(Number(item.vat || 0))}</span>${poPayBadges(item)}${poReceiptBadge(item)}${docInvoice(item)?.requestedAt ? `<br><span class="badge ${docInvoice(item).status === "issued" ? "ok" : "warn"}" style="font-size:11px">계산서 ${docInvoice(item).status === "issued" ? "발행" : "요청"}</span>` : ""}</td>
       <td class="m-actions"><div class="row-actions">
         ${(item.docType || "purchase_order") === "purchase_order" && item.status !== "cancelled" ? `<button type="button" data-po-confirm="${item.id}" title="견적서·거래명세서를 받아 수량·단가가 바뀌었으면 고칩니다">확정</button>
           ${can("payments", "create") && (!item.pay || item.pay.diff > 0) ? `<button type="button" data-po-payreq="${item.id}">지급요청</button>` : ""}` : ""}
@@ -8316,9 +8607,12 @@ function bindPurchaseOrders() {
     state.procurement.editingPurchaseOrder = null;
     renderApp();
   });
+  bindDocBulk();
+  bindInvoiceModal();
   app.querySelectorAll("[data-delete-purchase-order]").forEach((button) => {
     button.addEventListener("click", async () => {
-      if (!confirm("이 발주서를 삭제할까요?")) return;
+      const doc = (state.purchaseOrders || []).find((p) => p.id === button.dataset.deletePurchaseOrder);
+      if (!confirm(`${doc?.docNo || "이 문서"}를 삭제할까요?${doc?.salesOrderCode ? `\n판매 주문 ${doc.salesOrderCode}와의 연결도 끊어집니다.` : ""}`)) return;
       try {
         await api(`/api/purchase-orders/${button.dataset.deletePurchaseOrder}`, { method: "DELETE" });
       } catch (error) {
@@ -15800,7 +16094,7 @@ function salesGrossMode(partner) {
 const SALES_NEXT_LABEL = { statement: "명세서 만들기", send: "업체 전달 표시", invoice: "청구·계산서 요청", issue: "계산서 발행 완료", receive: "입금 확인" };
 
 function salesViewNav(ss) {
-  return `<div class="npb-subnav">${[["orders", "주문"], ["pricing", "판매처 가격"]].map(([k, l]) => `<button class="npb-subtab ${(ss.view || "orders") === k ? "active" : ""}" data-sales-view="${k}">${l}</button>`).join("")}</div>`;
+  return `<div class="npb-subnav">${[["orders", "주문"], ["invoices", "계산서 발행"], ["pricing", "판매처 가격"]].map(([k, l]) => `<button class="npb-subtab ${(ss.view || "orders") === k ? "active" : ""}" data-sales-view="${k}">${l}</button>`).join("")}</div>`;
 }
 
 // 판매처 배송비 조건: 품목 합계가 기준 미만이면 '배송비' 줄을 붙이고, 넘으면 뗀다(서버 shippingFor 와 같은 규칙).
@@ -15848,6 +16142,7 @@ function salesSplitBoxes(d, gross) {
 function renderSales() {
   const ss = salesState();
   if (ss.view === "pricing") return renderPricing();
+  if (ss.view === "invoices") return renderInvoiceList() + renderInvoiceModal();
   const head = pageHead("판매", "주문이 들어오면 여기서 명세서 → 업체 전달 → 청구·계산서 → 입금 확인까지 한 번에 진행합니다.") + salesViewNav(ss);
   if (ss.list === null) return `${head}<section class="panel"><div class="panel-body"><p class="muted">불러오는 중…</p></div></section>`;
   const meta = ss.meta || {};
@@ -15886,10 +16181,12 @@ function renderSales() {
             <td>${o.next ? `<span class="muted">${h(SALES_NEXT_LABEL[o.next] || "")}</span>` : ""}</td></tr>`).join("") || `<tr><td colspan="8" class="empty">해당하는 주문이 없습니다.</td></tr>`}</tbody>
         </table></div>
         <div class="toolbar"><button data-sales-sellmate ${(ss.picked || []).length ? "" : "disabled"}>셀메이트 발주파일 받기${(ss.picked || []).length ? ` (${ss.picked.length}건)` : ""}</button>
+          ${can("sales", "edit") ? `<button data-sales-invoice-bulk ${(ss.picked || []).length ? "" : "disabled"}>계산서 발행요청${(ss.picked || []).length ? ` (${ss.picked.length}건)` : ""}</button>` : ""}
           <span class="muted">고른 주문을 한 파일로 받습니다. 주문번호(SO-…)로 셀메이트가 중복을 거릅니다.</span></div>
       </div>
       <div class="panel">${ss.selectedId ? renderSalesDetail() : renderSalesForm()}</div>
-    </section>`;
+    </section>
+    ${renderInvoiceModal()}`;
 }
 
 function renderSalesForm() {
@@ -15963,23 +16260,15 @@ function renderSalesDetail() {
         <span class="muted">${h(o.title)} · 주문일 ${h(o.orderDate || "")}${o.dueDate ? ` · 입금기한 ${h(o.dueDate)}` : ""}</span></p>
       <p class="muted">셀메이트 발주등록 <button data-sales-sellmate-one="${h(o.id)}">파일 받기</button> · 주문번호 ${h(o.code)} 로 올라갑니다${o.deliveryPlace?.address ? "" : ` · <span class="danger-text">받는 분 주소 없음</span>`}</p>
       ${step("statement", "명세서", o.statementId
-        ? `${h(o.statementNo)} <a href="/api/purchase-orders/${h(o.statementId)}/excel">엑셀</a> · <a href="/api/purchase-orders/${h(o.statementId)}/pdf" target="_blank">PDF</a>`
+        ? `${h(o.statementNo)} <a href="/api/purchase-orders/${h(o.statementId)}/excel">엑셀</a> · <a href="/api/purchase-orders/${h(o.statementId)}/pdf" target="_blank">PDF</a> · <button class="small" data-goto-doc="${h(o.statementId)}">명세서로 가기 ›</button>`
         : can("sales", "edit") ? `<button class="primary" data-sales-step="statement">명세서 만들기</button>` : "")}
       ${step("sent", "업체 전달", o.sentAt ? `${h(o.sentAt)} · ${h(o.sentMethod || "")}`
         : o.statementId && can("sales", "edit") ? `<select data-sales-send-method>${(meta.sendMethods || []).map((m) => `<option>${h(m)}</option>`).join("")}</select> <button data-sales-step="send">전달했음</button>` : "")}
       ${step("invoiced", "청구·계산서", o.invoice?.requestedAt
         ? `${h(o.invoice.type)} · <span class="badge ${o.invoice.status === "issued" ? "muted" : "warn"}">${h((meta.invoiceStatuses || {})[o.invoice.status] || o.invoice.status)}</span>
-           ${o.invoice.assigneeName ? ` · 담당 ${h(o.invoice.assigneeName)}` : ""}${o.invoice.issuedAt ? ` ${h(o.invoice.issuedAt)} 발행` : ""}${o.invoice.email ? `<br><span class="muted">${h(o.invoice.email)}</span>` : ""}${o.invoice.content ? `<br><span class="muted">${h(o.invoice.content)}</span>` : ""}
+           ${o.invoice.assigneeName ? ` · 담당 ${h(o.invoice.assigneeName)}` : ""}<br><span class="muted">발행일 ${h(o.invoice.issueDate || "-")}${o.invoice.dueDate ? ` · 입금기한 ${h(o.invoice.dueDate)}` : ""}${o.invoice.issuedAt ? ` · ${h(o.invoice.issuedAt)} 발행` : ""}</span>${o.invoice.email ? `<br><span class="muted">${h(o.invoice.email)}</span>` : ""}${o.invoice.content ? `<br><span class="muted">${h(o.invoice.content)}</span>` : ""}
            ${o.invoice.status === "requested" && can("sales", "invoice") ? `<br><button data-sales-step="issue">발행 완료</button>` : ""}`
-        : o.sentAt && can("sales", "edit") ? `
-          <div class="field two"><div><select data-sales-inv-type>${(meta.invoiceTypes || []).map((t) => `<option>${h(t)}</option>`).join("")}</select></div>
-          <div><input type="date" data-sales-inv-due value="${h(o.dueDate || "")}" title="입금기한"></div></div>
-          <input data-sales-inv-email value="${h(partner?.invoiceEmail || "")}" placeholder="발행용 이메일">
-          <input data-sales-inv-content placeholder="발행내용(필요시)">
-          <div><label class="muted" style="font-size:12px">발행 담당자</label><select data-sales-inv-assignee><option value="">지정 안 함</option>
-            ${(meta.invoiceAssignees || []).map((a) => `<option value="${h(a.id)}" ${a.id === meta.invoiceAssigneeId ? "selected" : ""}>${h(a.name)}</option>`).join("")}</select></div>
-          <div data-sales-inv-team>${teamSendControls("invoice")}</div>
-          <button data-sales-step="invoice">청구·계산서 요청</button>` : "")}
+        : can("sales", "edit") && o.stage !== "cancelled" ? `<button data-invoice-open="sales:${h(o.id)}">청구·계산서 요청</button>` : "")}
       ${step("paid", "입금 확인", `${(o.receipts || []).map((r) => `<div>${h(r.date)} ${money.format(r.amount)}원 ${r.memo ? `· ${h(r.memo)}` : ""}</div>`).join("")}
         ${o.remaining > 0 && o.stage !== "cancelled" && can("sales", "receive") ? `<div class="toolbar"><input data-sales-rcv-amount inputmode="numeric" value="${money.format(o.remaining)}" style="width:120px"><input type="date" data-sales-rcv-date value="${today}"><button data-sales-step="receive">입금 확인</button></div>` : ""}`)}
       <div class="toolbar" style="margin-top:12px">
@@ -15996,6 +16285,7 @@ function bindSales() {
   const ss = salesState();
   app.querySelectorAll("[data-sales-view]").forEach((b) => b.addEventListener("click", () => { ss.view = b.dataset.salesView; renderApp(); }));
   if (ss.view === "pricing") { bindPricing(); return; }
+  if (ss.view === "invoices") { bindInvoiceList(); bindInvoiceModal(); return; }
   if (!ss.pricing && !ss.pricingLoading) {
     // 주문 입력에서 판매처를 고를 수 있게 판매처 목록도 불러 둔다.
     ss.pricingLoading = true;
@@ -16059,6 +16349,9 @@ function bindSales() {
     salesSellmateDownload(ss.picked);
   });
   app.querySelector("[data-sales-sellmate-one]")?.addEventListener("click", (e) => salesSellmateDownload([e.currentTarget.dataset.salesSellmateOne]));
+  app.querySelector("[data-sales-invoice-bulk]")?.addEventListener("click", () => openInvoiceModal((ss.picked || []).map((x) => `sales:${x}`)));
+  bindInvoiceModal();
+  bindGotoDoc();
   app.querySelector("[data-sales-partner]")?.addEventListener("change", () => {
     const d = readDraft();
     // 거래처에 연결된 판매처가 있으면 같이 고른다(판매처 가격 › 판매처 설정의 '거래처').
