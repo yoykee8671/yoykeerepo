@@ -54,6 +54,23 @@ def build(ws, spec):
     # ID column exists only to round-trip an upload back to the right
     # record -- narrow it out of the way rather than delete it, since a
     # script column is easy to re-widen by hand if someone needs to read it.
+    # 금액 열(1부터 센 번호)은 천 단위 쉼표, 합계 줄은 굵게, 인쇄는 가로·한 장 폭(목록 PDF용).
+    for ci in spec.get("moneyCols") or []:
+        for ri in range(2, len(rows) + 2):
+            ws.cell(row=ri, column=ci).number_format = "#,##0"
+    if spec.get("totalRow") and rows:
+        for ci in range(1, len(headers) + 1):
+            c = ws.cell(row=len(rows) + 1, column=ci)
+            c.font = HEADER_FONT
+            c.fill = HEADER_FILL
+    if spec.get("landscape"):
+        ws.page_setup.orientation = "landscape"
+        ws.page_setup.paperSize = ws.PAPERSIZE_A4
+        ws.page_setup.fitToWidth = 1
+        ws.page_setup.fitToHeight = 0
+        ws.sheet_properties.pageSetUpPr.fitToPage = True
+        ws.print_title_rows = "1:1"
+
     if headers and headers[0].upper() == "ID":
         ws.column_dimensions["A"].width = 4
         ws.column_dimensions["A"].hidden = True
