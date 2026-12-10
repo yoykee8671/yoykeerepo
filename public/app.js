@@ -7570,7 +7570,7 @@ function renderDeliveryPlaceRow(item) {
   return `
     <tr class="hub-go" data-row-edit="[data-edit-delivery-place]">
       ${bulkCell("deliveryPlaces", item.id)}<td>${codeTag(item)}${h(item.name)}</td>
-      <td>${h(item.address)}</td>
+      <td>${item.zipcode ? `<span class="muted">(${h(item.zipcode)})</span> ` : ""}${h(item.address)}</td>
       <td>${h(item.contactName)}${item.contactPhone ? ` · ${h(item.contactPhone)}` : ""}</td>
       <td><div class="row-actions"><button data-edit-delivery-place="${item.id}">수정</button><button data-edit-procurement-popup="deliveryPlace" data-record-id="${item.id}">새 창</button><button class="danger icon-btn" data-delete-delivery-place="${item.id}" aria-label="삭제" title="삭제">×</button></div></td>
     </tr>`;
@@ -7585,7 +7585,8 @@ function renderDeliveryPlaceForm() {
   return `
     <form class="form-grid" data-delivery-place-form>
       <div class="field"><label>납품지명</label><input name="name" value="${h(d.name)}" required></div>
-      <div class="field"><label>주소</label><input name="address" value="${h(d.address)}"></div>
+      <div class="field zip-address"><div><label>우편번호</label><input name="zipcode" inputmode="numeric" maxlength="10" value="${h(d.zipcode)}"></div>
+        <div><label>주소</label><input name="address" value="${h(d.address)}"></div></div>
       <div class="field two">
         <div><label>담당자명</label><input name="contactName" value="${h(d.contactName)}"></div>
         <div><label>전화번호</label><input name="contactPhone" value="${h(d.contactPhone)}"></div>
@@ -8026,7 +8027,7 @@ function deliveryPlaceFields(delivery) {
   if (!delivery || typeof delivery !== "object") return [];
   return [
     ["납품장소명", delivery.name],
-    ["주소", delivery.address],
+    ["주소", delivery.zipcode ? `(${delivery.zipcode}) ${delivery.address || ""}` : delivery.address],
     ["담당자명", delivery.contactName],
     ["전화번호", delivery.contactPhone],
     ["배송메모", delivery.note]
@@ -8132,7 +8133,7 @@ function renderPurchaseOrderForm() {
         </datalist>
         <input name="deliveryPlaceName" list="po-delivery-place-options" placeholder="납품장소명 (검색 또는 신규 입력)" value="${h(po.deliveryPlace?.name)}">
         <div class="field four" style="margin-top:6px">
-          <div><input name="deliveryPlaceAddress" placeholder="주소" value="${h(po.deliveryPlace?.address)}"></div>
+          <div class="zip-address"><input name="deliveryPlaceZipcode" placeholder="우편번호" inputmode="numeric" maxlength="10" value="${h(po.deliveryPlace?.zipcode)}"><input name="deliveryPlaceAddress" placeholder="주소" value="${h(po.deliveryPlace?.address)}"></div>
           <div><input name="deliveryPlaceContactName" placeholder="담당자명" value="${h(po.deliveryPlace?.contactName)}"></div>
           <div><input name="deliveryPlaceContactPhone" placeholder="전화번호" value="${h(po.deliveryPlace?.contactPhone)}"></div>
           <div><input name="deliveryPlaceNote" placeholder="배송 메모" value="${h(po.deliveryPlace?.note)}"></div>
@@ -8546,6 +8547,7 @@ function bindPurchaseOrders() {
   const deliveryNameInput = form.querySelector("[name=deliveryPlaceName]");
   const deliveryAddressInput = form.querySelector("[name=deliveryPlaceAddress]");
   const deliveryContactNameInput = form.querySelector("[name=deliveryPlaceContactName]");
+  const deliveryZipInput = form.querySelector("[name=deliveryPlaceZipcode]");
   const deliveryContactPhoneInput = form.querySelector("[name=deliveryPlaceContactPhone]");
   const deliveryNoteInput = form.querySelector("[name=deliveryPlaceNote]");
   let lastAutofillName = null;
@@ -8555,6 +8557,7 @@ function bindPurchaseOrders() {
     if (match) {
       lastAutofillName = match.name;
       deliveryAddressInput.value = match.address || "";
+      if (deliveryZipInput) deliveryZipInput.value = match.zipcode || "";
       deliveryContactNameInput.value = match.contactName || "";
       deliveryContactPhoneInput.value = match.contactPhone || "";
       deliveryNoteInput.value = match.note || "";
@@ -8565,6 +8568,7 @@ function bindPurchaseOrders() {
     if (lastAutofillName !== null) {
       lastAutofillName = null;
       deliveryAddressInput.value = "";
+      if (deliveryZipInput) deliveryZipInput.value = "";
       deliveryContactNameInput.value = "";
       deliveryContactPhoneInput.value = "";
       deliveryNoteInput.value = "";
@@ -8577,6 +8581,7 @@ function bindPurchaseOrders() {
     body.lineItems = getLineItems();
     body.deliveryPlace = {
       name: String(body.deliveryPlaceName || "").trim(),
+      zipcode: String(body.deliveryPlaceZipcode || "").trim(),
       address: String(body.deliveryPlaceAddress || "").trim(),
       contactName: String(body.deliveryPlaceContactName || "").trim(),
       contactPhone: String(body.deliveryPlaceContactPhone || "").trim(),
@@ -8585,6 +8590,7 @@ function bindPurchaseOrders() {
     const saveDeliveryPlace = body.saveDeliveryPlace === "on";
     delete body.deliveryPlaceName;
     delete body.deliveryPlaceAddress;
+    delete body.deliveryPlaceZipcode;
     delete body.deliveryPlaceContactName;
     delete body.deliveryPlaceContactPhone;
     delete body.deliveryPlaceNote;
@@ -15883,7 +15889,7 @@ function renderSalesForm() {
             <datalist id="sales-dp">${(state.deliveryPlaces || []).map((p) => `<option value="${h(p.name)}">`).join("")}</datalist></div>
         </div>
         <div class="field two">
-          <div><label>우편번호 <span class="muted" style="font-weight:400">(셀메이트 파일용·선택)</span></label><input name="zipcode" value="${h(d.zipcode || "")}" inputmode="numeric"></div>
+          <div><label>우편번호 <span class="muted" style="font-weight:400">(비우면 납품지 우편번호)</span></label><input name="zipcode" value="${h(d.zipcode || "")}" inputmode="numeric" placeholder="${h((state.deliveryPlaces || []).find((p) => p.name === d.deliveryPlaceName)?.zipcode || "")}"></div>
           <div><label>배송메세지 <span class="muted" style="font-weight:400">(셀메이트 파일용)</span></label><input name="deliveryMessage" value="${h(d.deliveryMessage || "")}"></div>
         </div>
         <div class="field">

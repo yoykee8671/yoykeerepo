@@ -3259,3 +3259,7 @@ summary, .code-tag, .form-unfold, .form-fold, .npb-subtab, .th-sort, .file-butto
 .sales-lines th:nth-child(2), .sales-lines td:nth-child(2) { width: 62px; }
 .sales-lines th:nth-child(3), .sales-lines td:nth-child(3) { width: 96px; }
 .sales-lines th:nth-child(4), .sales-lines td:nth-child(4) { width: 84px; }
+
+/* 우편번호 + 주소: 우편번호는 좁게, 주소는 남은 폭 전부. */
+.zip-address { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 6px; }
+.zip-address input { min-width: 0; }
