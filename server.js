@@ -759,6 +759,8 @@ function fullPermissions() {
 // - 박스단위 출고: 한 송장에 박스 입수(45g 100개, 180g 32개) 이상이면 박스로
 //   센다(올림). 박스당 중형 4,000 + 물류비 800.
 // - 용달 출고: 박스당 포장비(800)만. 용달 운송비 자체는 지금처럼 별도청구.
+const NPB_DOTEON_QUICK = { key: "quick", label: "퀵/용달", freight: 0, handling: 0, manual: true, vatSplit: true };
+
 const NPB_PICKY_LOGISTICS_2026_09 = {
   from: "2026-09",
   shipTypes: [
@@ -835,7 +837,10 @@ export function buildNpbNamespace() {
       // 건드리지 않고 유형을 늘릴 수 있다.
       shipTypes: [
         { key: "small", label: "소형 출고", freight: 2650, handling: 1430 },
-        { key: "large", label: "대형 출고", freight: 4400, handling: 1430 }
+        { key: "large", label: "대형 출고", freight: 4400, handling: 1430 },
+        // 퀵·용달은 건마다 금액이 달라 VAT 포함 합계를 직접 적는다(2026-12-09 사용자).
+        // 다른 실비처럼 합계에 넣어 정산에서 공제하고, 공급가/VAT 는 자동으로 나눠 보여 준다.
+        NPB_DOTEON_QUICK
       ],
       // 실비를 정산에서 공제하지 않고 별도 청구할지. 브랜드마다 다르다.
       billSeparately: false,
@@ -2082,6 +2087,12 @@ function migrateDb(db) {
           { key: "small", label: "소형 출고", freight: number(cfg.smallShip), handling: number(cfg.pickPack) },
           { key: "large", label: "대형 출고", freight: number(cfg.largeShip), handling: number(cfg.pickPack) }
         ];
+        changed = true;
+      }
+      // 도톤 퀵/용달 수기 줄(2026-12-09). 이미 만든 DB 에는 시드가 닿지 않아 한 번만 붙인다.
+      if (npbBrand.id === "doteon" && !cfg.quickAdded) {
+        if (!cfg.shipTypes.some((t) => t.key === NPB_DOTEON_QUICK.key)) cfg.shipTypes.push({ ...NPB_DOTEON_QUICK });
+        cfg.quickAdded = true;
         changed = true;
       }
       if (cfg.billSeparately === undefined) {
@@ -4122,6 +4133,8 @@ export function npbComputeShipping(counts, costConfig) {
     const count = number(entry.count);
     const unit = number(t.freight) + number(t.handling);
     const amount = t.manual ? number(entry.amount) : count * unit;
+    // VAT 포함 합계로 적는 줄은 공급가/VAT 를 나눠 둔다(공급가 = 합계 / 1.1 반올림).
+    const supply = t.vatSplit ? Math.round(amount / 1.1) : null;
     return {
       key: t.key,
       label: t.label || t.key,
@@ -4133,6 +4146,8 @@ export function npbComputeShipping(counts, costConfig) {
       handlingLabel: t.handlingLabel || "",
       // 용달·퀵처럼 건별 사정이 다른 운송은 합계에 넣지 않고 개별 기재한다.
       excludeFromTotal: Boolean(t.excludeFromTotal),
+      vatSplit: Boolean(t.vatSplit),
+      ...(t.vatSplit ? { supply, vat: amount - supply } : {}),
       count,
       freight: number(t.freight),
       handling: number(t.handling),
@@ -4618,7 +4633,9 @@ function npbBuildInvoice(db, settlement, type) {
         unit: row.manual ? 0 : number(row.freight) + number(row.handling),
         amount: number(row.amount),
         note: row.manual
-          ? "건별 실비"
+          ? (row.vatSplit && number(row.amount)
+            ? `건별 실비 · 공급가 ${Math.round(number(row.amount) / 1.1).toLocaleString()} + VAT ${(number(row.amount) - Math.round(number(row.amount) / 1.1)).toLocaleString()}`
+            : "건별 실비")
           : row.handlingLabel && !number(row.freight)
             ? `${row.handlingLabel} ${number(row.handling).toLocaleString()} × ${number(row.count).toLocaleString()}${row.unitLabel || "건"}`
             : `운임 ${number(row.freight).toLocaleString()} + 부자재/피킹 ${number(row.handling).toLocaleString()}`

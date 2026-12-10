@@ -9584,6 +9584,14 @@ function npbShipRow(type) {
   };
 }
 
+// VAT 포함 합계 → 공급가/VAT (공급가 = 합계 / 1.1 반올림). 서버와 같은 규칙.
+function npbVatSplitText(amount) {
+  const total = Number(amount || 0);
+  if (!total) return "VAT 포함 합계를 적으면 공급가를 나눠 드립니다.";
+  const supply = Math.round(total / 1.1);
+  return `공급가 ${money.format(supply)} + VAT ${money.format(total - supply)}`;
+}
+
 function npbLogisticsCost() {
   // 용달·퀵처럼 개별 기재하는 유형은 합계에서 뺀다.
   return npbShipTypes()
@@ -11120,7 +11128,9 @@ function renderNpbExpenses() {
       <tr>
         <td>${h(row.label)}</td>
         <td>
-          ${row.source
+          ${row.manual
+            ? `<div class="muted">건별 실비를 직접 적습니다${row.vatSplit ? " (VAT 포함 합계)" : ""}.</div>`
+            : row.source
             ? `<div class="muted">${h(breakdown.find((b) => b.key === row.source)?.label || row.source)} 파일에서 자동 계산 · 숫자는 고칠 수 있습니다.</div>`
             : `<input type="file" accept=".csv,.xls,.xlsx" data-npb-shipfile="${h(row.key)}">
           ${file
@@ -11132,7 +11142,9 @@ function renderNpbExpenses() {
         <td><input class="num" type="number" min="0" data-npb-ship="${h(row.key)}" value="${h(row.count)}"></td>
         <td class="num">${row.manual ? "-" : money.format(Number(row.freight || 0) + Number(row.handling || 0))}</td>
         <td class="num">${row.manual
-          ? `<input class="num" type="number" min="0" data-npb-ship-amt="${h(row.key)}" value="${h(row.amount)}">`
+          ? `<input class="num" type="number" min="0" data-npb-ship-amt="${h(row.key)}" value="${h(row.amount)}"
+              ${row.vatSplit ? 'placeholder="VAT 포함 합계"' : ""}>
+            ${row.vatSplit ? `<div class="muted nowrap" data-npb-vat-split="${h(row.key)}">${npbVatSplitText(row.amount)}</div>` : ""}`
           : money.format(row.amount)}</td>
         <td class="muted">${row.excludeFromTotal ? "합계 제외 · 개별청구" : ""}</td>
       </tr>${detail}`;
@@ -11546,9 +11558,10 @@ function renderNpbCostSection() {
       <div class="npb-ship-row">
         <input class="num" type="number" min="0" data-npb-ship="${h(r.key)}" value="${h(r.count)}" placeholder="건수">
         ${r.manual
-          ? `<input class="num" type="number" min="0" data-npb-ship-amt="${h(r.key)}" value="${h(r.amount)}" placeholder="금액">`
+          ? `<input class="num" type="number" min="0" data-npb-ship-amt="${h(r.key)}" value="${h(r.amount)}" placeholder="${r.vatSplit ? "VAT 포함 합계" : "금액"}">`
           : `<span class="muted">= ${money.format(r.amount)}원</span>`}
       </div>
+      ${r.vatSplit ? `<span class="muted" data-npb-vat-split="${h(r.key)}">${npbVatSplitText(r.amount)}</span>` : ""}
       ${r.excludeFromTotal ? `<span class="muted">합계에 넣지 않고 개별 기재합니다.</span>` : ""}
     </div>`).join("");
 
@@ -12731,6 +12744,9 @@ function bindNpbWorksheet() {
   app.querySelectorAll("[data-npb-ship-amt]").forEach((inp) => {
     inp.addEventListener("input", (e) => {
       setShip(inp.dataset.npbShipAmt, "amount", e.target.value);
+      app.querySelectorAll(`[data-npb-vat-split="${inp.dataset.npbShipAmt}"]`).forEach((el) => {
+        el.textContent = npbVatSplitText(e.target.value);
+      });
       renderNpbWorksheetLive();
     });
   });
