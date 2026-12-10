@@ -6489,7 +6489,10 @@ function sanitizePurchaseOrderLineItems(raw) {
         unit: String(item.unit || "").trim(),
         unitPrice,
         grossUnitPrice,
-        totalPrice: Math.round(quantity * unitPrice)
+        totalPrice: Math.round(quantity * unitPrice),
+        // 박스 줄(판매처 박스 단가): 수량 = 박스 수, perBox = 박스 입수. 셀메이트 파일에서 낱개로 풀 때 쓴다.
+        ...(number(item.perBox) > 1 ? { perBox: Math.round(number(item.perBox)), baseItemName: String(item.baseItemName || "").trim(),
+          boxCode: String(item.boxCode || "").trim() } : {})
       };
     })
     .filter((item) => item.itemName);
@@ -15261,7 +15264,7 @@ async function routeApi(req, res, url) {
     const findChannel = (cid) => (db.salesChannels || []).find((c) => c.id === cid);
     const shapeChannel = (body, base = {}) => {
       const next = { ...base };
-      for (const key of ["name", "type", "pricingMode", "vatMode", "roundMethod", "partnerId", "memo"]) {
+      for (const key of ["name", "type", "pricingMode", "vatMode", "roundMethod", "partnerId", "memo", "sellmateBoxMode"]) {
         if (key in body) next[key] = String(body[key] ?? "").trim().slice(0, 200);
       }
       for (const key of ["rate", "feeRate", "roundUnit"]) if (key in body) next[key] = number(String(body[key] ?? "").replace(/,/g, ""));
@@ -15352,8 +15355,15 @@ async function routeApi(req, res, url) {
         source: "직접 입력", createdBy: who, createdAt: now(), active: true
       };
       if (body.feeRate !== undefined && body.feeRate !== "") x.feeRate = number(body.feeRate);
+      // 박스 단가: 입수 + 박스 가격(판매처 금액 기준). 셀메이트 박스코드·이름은 선택.
+      const boxQty = Math.round(number(String(body.boxQty ?? "").replace(/,/g, "")));
+      const boxPrice = Math.round(number(String(body.boxPrice ?? "").replace(/,/g, "")));
+      if (boxQty > 0 || boxPrice > 0) {
+        if (!(boxQty > 1 && boxPrice > 0)) { sendJson(res, 400, { error: "박스 입수(2 이상)와 박스 가격을 함께 입력하세요." }); return; }
+        Object.assign(x, { boxQty, boxPrice, boxCode: String(body.boxCode || "").trim().slice(0, 60), boxName: String(body.boxName || "").trim().slice(0, 200) });
+      }
       if (mode === "fixed" && !(x.price > 0)) { sendJson(res, 400, { error: "고정가를 입력하세요." }); return; }
-      if (!mode && x.feeRate === undefined) { sendJson(res, 400, { error: "가격 또는 수수료율을 입력하세요." }); return; }
+      if (!mode && x.feeRate === undefined && !x.boxQty) { sendJson(res, 400, { error: "가격, 수수료율 또는 박스 단가를 입력하세요." }); return; }
       if (x.from && x.to && x.from > x.to) { sendJson(res, 400, { error: "기간이 거꾸로입니다." }); return; }
       await erp.put("channelPrices", x);
       addAudit(db, actor, "create", "channelPrice", x.id, `${ch.name} · ${item.name} 가격 예외`, null, x);
@@ -15475,7 +15485,8 @@ async function routeApi(req, res, url) {
         return String(m?.barcode || "").trim() || itemsByName.get(normalizeItemKey("", l.itemName)) || String(l.itemCode || m?.code || "").trim();
       };
       const supplierOf = (o) => db.partners.find((p) => p.id === o.partnerId)?.name || o.partnerName || "";
-      const { rows, skipped } = sellmateOrder.buildSellmateOrderRows(picked, { supplierOf, codeOf });
+      const boxModeOf = (o) => pricing.normalizeChannel((db.salesChannels || []).find((c) => c.id === o.salesChannelId) || {}).sellmateBoxMode;
+      const { rows, skipped } = sellmateOrder.buildSellmateOrderRows(picked, { supplierOf, codeOf, boxModeOf });
       if (!rows.length) { sendJson(res, 400, { error: `내보낼 품목이 없습니다. ${skipped.join(" / ")}` }); return; }
       const buffer = await buildRowsXlsx("주문서 양식", sellmateOrder.SELLMATE_ORDER_HEADERS, rows);
       const suppliers = [...new Set(picked.map(supplierOf).filter(Boolean))];
@@ -16686,8 +16697,45 @@ const server = http.createServer(async (req, res) => {
 // effects — pure functions are re-used without starting the server.
 const isMainModule = Boolean(process.argv[1]) &&
   realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+// 테일릿(대리점) 판매처 가격 1회 세팅(2026-12-10 사용자 확인):
+// 픽키 공급률 48%(45g 3,264원·180g 12,912원), 박스 45g 100개 285,600원·180g 32개 395,868원,
+// 도톤 고정가 9,460원. 이미 화면에서 정한 규칙·같은 id 예외는 덮지 않는다.
+async function seedTailitPricing() {
+  const flagId = "pricingSeedTailit20261210";
+  if (await erp.get("settings", flagId)) return;
+  const db = await readDb();
+  const ch = (db.salesChannels || []).find((c) => (c.npbChannelCodes || []).includes("picky_tailit"));
+  if (!ch) return;
+  const stamp = now();
+  if (!ch.pricingMode) Object.assign(ch, { pricingMode: "supply_rate", rate: 48, vatMode: "included", updatedAt: stamp });
+  if (!ch.partnerId) ch.partnerId = db.partners.find((p) => p.name === "테일릿")?.id || "";
+  const refs = new Set(pricingItems(db).map((it) => it.ref));
+  const names = new Map(pricingItems(db).map((it) => [it.ref, it.name]));
+  const rows = [
+    { key: "pb45_chicken", boxQty: 100, boxPrice: 285600 }, { key: "pb45_vegan", boxQty: 100, boxPrice: 285600 },
+    { key: "pb180_chicken", boxQty: 32, boxPrice: 395868 }, { key: "pb180_vegan", boxQty: 32, boxPrice: 395868 },
+    { key: "fc", mode: "fixed", price: 9460 }, { key: "os", mode: "fixed", price: 9460 }
+  ];
+  let made = 0;
+  for (const r of rows) {
+    const itemRef = `npb:${r.key}`;
+    if (!refs.has(itemRef)) continue;
+    const xid = `chp_seed_tailit_${r.key}`;
+    if (await erp.get("channelPrices", xid)) continue;
+    await erp.put("channelPrices", { id: xid, channelId: ch.id, itemRef, itemName: names.get(itemRef) || "", mode: r.mode || "",
+      price: r.price || 0, rate: 0, vatMode: "", from: "", to: "", note: r.boxQty ? "박스 단가" : "도톤 테일릿 공급가",
+      ...(r.boxQty ? { boxQty: r.boxQty, boxPrice: r.boxPrice, boxCode: "", boxName: "" } : {}),
+      source: "사용자 확인 2026-12-10", createdBy: "세팅", createdAt: stamp, active: true });
+    made += 1;
+  }
+  addAudit(db, { id: "system", name: "세팅", role: "owner" }, "update", "pricing", ch.id, `테일릿 판매처 가격 세팅(공급률 48%, 예외 ${made}건)`, null, null);
+  await writeDb(db);
+  await erp.put("settings", { id: flagId, doneAt: stamp, exceptions: made });
+}
+
 if (isMainModule) {
   await ensureDb();
+  try { await seedTailitPricing(); } catch (error) { console.error("[seed] 테일릿 판매처 가격 세팅 실패:", error.message); }
   server.listen(PORT, HOST, () => {
     console.log(`WooofPay running at http://${HOST}:${PORT}`);
   });

@@ -15770,6 +15770,14 @@ function salesItemHints(partnerId) {
 }
 
 // 서버와 같은 규칙: 거래처 기본값 → 지난 명세서 방식 → 부가세 별도.
+// 주문의 금액 기준: 판매처를 골랐으면 판매처 기준(VAT 포함/별도) — 판매처 가격이 그 기준으로 정해져 있어
+// 합계가 1원도 어긋나지 않는다(2026-12-10). 판매처가 없으면 거래처 기준.
+function salesOrderGross(d) {
+  const ch = (salesState().pricing?.channels || []).find((c) => c.id === d?.salesChannelId);
+  if (ch) return ch.vatMode !== "excluded";
+  return salesGrossMode((state.partners || []).find((p) => p.id === d?.partnerId));
+}
+
 function salesGrossMode(partner) {
   if (!partner) return false;
   const mode = partner.priceMode || (state.purchaseOrders || []).find((p) => p.partnerId === partner.id && p.docType === "statement")?.priceMode;
@@ -15780,6 +15788,23 @@ const SALES_NEXT_LABEL = { statement: "명세서 만들기", send: "업체 전�
 
 function salesViewNav(ss) {
   return `<div class="npb-subnav">${[["orders", "주문"], ["pricing", "판매처 가격"]].map(([k, l]) => `<button class="npb-subtab ${(ss.view || "orders") === k ? "active" : ""}" data-sales-view="${k}">${l}</button>`).join("")}</div>`;
+}
+
+// 판매처 박스 단가가 있는 품목을 박스 입수 이상 주문하면 '박스 n개 × 박스 가격' 줄과
+// 남는 낱개 줄로 나눈다(예: 130개 → 박스 1 + 낱개 30). 박스 가격은 입수로 나누어떨어지지 않을 수 있다.
+function salesSplitBoxes(d, gross) {
+  const out = [];
+  for (const l of d.lines) {
+    const q = Number(l.quantity || 0);
+    if (!l.box || l.perBox || q < l.box.qty) { out.push(l); continue; }
+    const boxes = Math.floor(q / l.box.qty);
+    const rest = q - boxes * l.box.qty;
+    out.push({ itemName: l.box.name || `${l.itemName} 박스(${money.format(l.box.qty)}개입)`, quantity: boxes,
+      price: gross ? l.box.gross : l.box.supply, priceNote: `박스 단가 · ${money.format(l.box.qty)}개 = ${money.format(l.box.price)}원`,
+      perBox: l.box.qty, baseItemName: l.itemName, boxCode: l.box.code || "", materialId: l.materialId || "" });
+    if (rest > 0) out.push({ ...l, quantity: rest, price: l.box.unitPrice || l.price, box: null, priceNote: `${l.priceNote || ""}${l.priceNote ? " · " : ""}박스 나머지 낱개` });
+  }
+  return { ...d, lines: out };
 }
 
 function renderSales() {
@@ -15833,7 +15858,7 @@ function renderSalesForm() {
   const d = ss.draft || { orderDate: new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10), lines: [{}, {}, {}] };
   const partners = (state.partners || []).filter((p) => p.isActive !== false && p.category !== "issuer");
   const partner = partners.find((p) => p.id === d.partnerId);
-  const gross = salesGrossMode(partner);
+  const gross = salesOrderGross(d);
   const hints = salesItemHints(d.partnerId);
   const pricingData = ss.pricing || {};
   const channels = (pricingData.channels || []).filter((c) => c.active !== false);
@@ -15866,10 +15891,10 @@ function renderSalesForm() {
           <datalist id="sales-items">${[...hints.keys()].map((n) => `<option value="${h(n)}">`).join("")}</datalist>
           <table class="sales-lines"><thead><tr><th>품목명</th><th>수량</th><th>단가</th><th>금액</th></tr></thead><tbody>
             ${d.lines.map((l, i) => `<tr>
-              <td><input data-sl-name="${i}" list="sales-items" value="${h(l.itemName || "")}"></td>
+              <td><input data-sl-name="${i}" list="sales-items" value="${h(l.itemName || "")}" title="${h(l.itemName || "")}">${l.priceNote ? `<span class="muted sales-line-note">${h(l.priceNote)}</span>` : ""}</td>
               <td><input data-sl-qty="${i}" inputmode="numeric" value="${h(l.quantity || "")}" aria-label="수량"></td>
               <td><input data-sl-price="${i}" inputmode="numeric" value="${h(l.price ? money.format(l.price) : "")}" aria-label="단가"></td>
-              <td class="num">${l.quantity && l.price ? money.format(Number(l.quantity) * Number(l.price)) : ""}${l.priceNote ? `<br><span class="muted" style="font-size:11px">${h(l.priceNote)}</span>` : ""}</td></tr>`).join("")}
+              <td class="num">${l.quantity && l.price ? money.format(Number(l.quantity) * Number(l.price)) : ""}</td></tr>`).join("")}
           </tbody></table>
           <button type="button" data-sl-add>줄 추가</button>
         </div>
@@ -15943,7 +15968,9 @@ function bindSales() {
     const f = formObject(form);
     const lines = [...form.querySelectorAll("[data-sl-name]")].map((el) => {
       const i = el.dataset.slName;
+      // 화면에 없는 값(품목 연결·박스 정보)은 앞 상태에서 이어 받는다.
       return {
+        ...(ss.draft?.lines?.[i] || {}),
         itemName: el.value.trim(),
         quantity: Number(String(form.querySelector(`[data-sl-qty="${i}"]`).value).replace(/,/g, "")) || "",
         price: Number(String(form.querySelector(`[data-sl-price="${i}"]`).value).replace(/,/g, "")) || "",
@@ -15993,19 +16020,22 @@ function bindSales() {
   // 품목을 고르면 예전 단가를 채운다.
   app.querySelectorAll("[data-sl-name]").forEach((el) => el.addEventListener("change", async () => {
     const d = readDraft();
-    const partner = (state.partners || []).find((p) => p.id === d.partnerId);
-    const gross = salesGrossMode(partner);
+    const gross = salesOrderGross(d);
     const hint = salesItemHints(d.partnerId).get(el.value.trim());
     const i = Number(el.dataset.slName);
+    // 품목이 바뀌면 예전 품목의 연결·박스 정보는 버린다.
+    if (d.lines[i].perBox) d.lines[i].price = "";
+    Object.assign(d.lines[i], { box: null, perBox: 0, baseItemName: "", boxCode: "", materialId: "" });
     // 판매처를 골랐으면 판매처 가격 체계에서 먼저 찾는다.
-    if (d.salesChannelId && el.value.trim() && !d.lines[i].price) {
+    if (d.salesChannelId && el.value.trim()) {
       try {
         const q = new URLSearchParams({ channelId: d.salesChannelId, itemName: el.value.trim(), date: d.orderDate || "" });
         const r = await api(`/api/pricing/lookup?${q}`);
-        if (r.found) {
+        if (r.found && !d.lines[i].price) {
           d.lines[i].price = gross ? r.gross : r.supply;
           d.lines[i].priceNote = `판매처 가격 · ${r.note}`;
         }
+        if (r.box) d.lines[i].box = { ...r.box, unitPrice: r.found ? (gross ? r.gross : r.supply) : 0 };
       } catch { /* fall back to past statements */ }
     }
     if (hint && !d.lines[i].price && hint.unitPrice != null) d.lines[i].price = gross ? (hint.grossUnitPrice || hint.unitPrice) : hint.unitPrice;
@@ -16013,21 +16043,25 @@ function bindSales() {
     ss.draft = d;
     renderApp();
   }));
-  app.querySelectorAll("[data-sl-qty], [data-sl-price]").forEach((el) => el.addEventListener("change", () => { ss.draft = readDraft(); renderApp(); }));
+  app.querySelectorAll("[data-sl-qty], [data-sl-price]").forEach((el) => el.addEventListener("change", () => {
+    const d = readDraft();
+    ss.draft = salesSplitBoxes(d, salesOrderGross(d));
+    renderApp();
+  }));
   app.querySelector("[data-sales-form]")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const d = readDraft();
-    const partner = (state.partners || []).find((p) => p.id === d.partnerId);
-    const gross = salesGrossMode(partner);
+    const gross = salesOrderGross(d);
     const dpBase = (state.deliveryPlaces || []).find((p) => p.name === d.deliveryPlaceName) || (d.deliveryPlaceName ? { name: d.deliveryPlaceName } : null);
     const dp = dpBase && d.zipcode ? { ...dpBase, zipcode: d.zipcode } : dpBase;
     const lineItems = d.lines.filter((l) => l.itemName && l.quantity).map((l) => ({
       itemName: l.itemName, quantity: l.quantity, materialId: l.materialId || "",
+      ...(l.perBox ? { perBox: l.perBox, baseItemName: l.baseItemName, boxCode: l.boxCode || "", unit: "박스" } : {}),
       unitPrice: gross ? Math.round(Number(l.price || 0) / 1.1) : Number(l.price || 0),
       grossUnitPrice: gross ? Number(l.price || 0) : Math.round(Number(l.price || 0) * 1.1)
     }));
     try {
-      const res = await api("/api/sales", { method: "POST", body: { partnerId: d.partnerId, salesChannelId: d.salesChannelId || "", orderDate: d.orderDate, dueDate: d.dueDate, channel: d.channel, memo: d.memo, deliveryMessage: d.deliveryMessage || "", deliveryPlace: dp, lineItems } });
+      const res = await api("/api/sales", { method: "POST", body: { partnerId: d.partnerId, salesChannelId: d.salesChannelId || "", priceMode: gross ? "gross" : "supply", orderDate: d.orderDate, dueDate: d.dueDate, channel: d.channel, memo: d.memo, deliveryMessage: d.deliveryMessage || "", deliveryPlace: dp, lineItems } });
       ss.draft = null;
       ss.selectedId = res.order.id;
       showToast(`${res.order.code} 주문을 등록했습니다. 이어서 명세서를 만드세요.`);
@@ -16157,6 +16191,7 @@ function renderPricingChannelForm(c) {
     <div class="field two"><div><label>거래처(명세서 상대)</label><select name="partnerId"><option value="">없음</option>
       ${partners.map((x) => `<option value="${x.id}" ${c.partnerId === x.id ? "selected" : ""}>${h(x.name)}</option>`).join("")}</select></div>
       <div><label>NPB 채널 코드 <span class="muted" style="font-weight:400">(쉼표)</span></label><input name="npbChannelCodes" value="${h((c.npbChannelCodes || []).join(", "))}"></div></div>
+    <div class="field"><label>셀메이트 발주파일 — 박스 줄</label><select name="sellmateBoxMode">${opt({ units: "낱개 수량으로 (박스 × 입수, 원래 상품코드)", boxCode: "박스코드로 (박스 상품코드, 박스 수)" }, c.sellmateBoxMode || "units")}</select></div>
     ${c.id ? `<label class="check"><input type="checkbox" name="active" ${c.active !== false ? "checked" : ""}> 사용 중</label>` : ""}
     <div class="toolbar"><button class="primary" type="submit">${c.id ? "규칙 저장" : "추가"}</button></div>
   </form>`;
@@ -16179,16 +16214,19 @@ function renderPricingSheet() {
           ${r.status === "ok" ? `<td class="num"><strong>${money.format(r.unitPrice)}</strong></td><td class="num">${money.format(r.supply)}</td><td class="num">${money.format(r.vat)}</td>`
             : `<td colspan="3"><span class="badge warn">${h(r.note)}</span></td>`}
           <td class="num">${r.feeRate ? `${Math.round(r.feeRate * 100) / 100}%` : ""}</td>
-          <td>${r.source ? `<span class="badge ${r.source === "exception" ? "" : "muted"}">${h(PRICE_SOURCE_LABEL[r.source])}</span> <span class="muted" style="font-size:11px">${h(r.status === "ok" && r.source !== "list" ? r.note : "")}</span>` : ""}</td></tr>`).join("")
+          <td>${r.source ? `<span class="badge ${r.source === "exception" ? "" : "muted"}">${h(PRICE_SOURCE_LABEL[r.source])}</span> <span class="muted" style="font-size:11px">${h(r.status === "ok" && r.source !== "list" ? r.note : "")}</span>` : ""}${r.box ? `<br><span class="muted" style="font-size:11px">박스 ${money.format(r.box.qty)}개 ${money.format(r.box.price)}원${r.box.code ? ` · ${h(r.box.code)}` : ""}</span>` : ""}</td></tr>`).join("")
           || `<tr><td colspan="7" class="empty">값을 매길 품목이 없습니다. NPB 제품과, 사업부가 PB·NPB인 브랜드의 단가표 품목이 여기 나옵니다.</td></tr>`}</tbody>
       </table></div>
       ${canEdit ? `<h3 style="margin-top:16px">예외 추가</h3>
       <form class="form-grid" data-pricing-ex-form>
         <div class="field"><label>품목</label><select name="itemRef" required><option value="">선택</option>${items.map((it) => `<option value="${h(it.ref)}">${h(it.name)}</option>`).join("")}</select></div>
-        <div class="field two"><div><label>방식</label><select name="mode"><option value="fixed">고정가</option><option value="discount">할인율 %</option><option value="supply_rate">공급률 %</option><option value="">가격은 규칙대로(수수료만)</option></select></div>
+        <div class="field two"><div><label>방식</label><select name="mode"><option value="fixed">고정가</option><option value="discount">할인율 %</option><option value="supply_rate">공급률 %</option><option value="">가격은 규칙대로(수수료·박스만)</option></select></div>
           <div><label>고정가 또는 %</label><input name="value" inputmode="decimal"></div></div>
         <div class="field two"><div><label>고정가 기준</label><select name="vatMode"><option value="">판매처 기준 따름</option><option value="included">VAT 포함</option><option value="excluded">VAT 별도</option></select></div>
           <div><label>수수료 % (다를 때만)</label><input name="feeRate" inputmode="decimal"></div></div>
+        <div class="field two"><div><label>박스 입수 <span class="muted" style="font-weight:400">(박스 단가가 있을 때)</span></label><input name="boxQty" inputmode="numeric" placeholder="예: 100"></div>
+          <div><label>박스 가격 <span class="muted" style="font-weight:400">(판매처 금액 기준)</span></label><input name="boxPrice" inputmode="numeric" placeholder="예: 285,600"></div></div>
+        <div class="field two"><div><label>셀메이트 박스코드 (선택)</label><input name="boxCode"></div><div><label>박스 상품명 (선택)</label><input name="boxName"></div></div>
         <div class="field two"><div><label>시작일 (행사)</label><input type="date" name="from"></div><div><label>종료일</label><input type="date" name="to"></div></div>
         <div class="field"><label>메모</label><input name="note"></div>
         <div class="toolbar"><button class="primary" type="submit">예외 저장</button></div>
@@ -16198,7 +16236,7 @@ function renderPricingSheet() {
         <thead><tr><th>품목</th><th>내용</th><th>기간</th><th>근거</th><th></th></tr></thead>
         <tbody>${exceptions.map((x) => `<tr class="${x.active === false ? "muted" : ""}">
           <td class="wrap">${h(x.itemName || (items.find((it) => it.ref === x.itemRef) || {}).name || x.itemRef)}</td>
-          <td>${x.mode === "fixed" ? `${money.format(x.price)}원${x.vatMode === "excluded" ? "(VAT별도)" : x.vatMode === "included" ? "(VAT포함)" : ""}` : x.mode ? `${h((ss.pricing.modes || {})[x.mode])} ${x.rate}%` : ""}${x.feeRate !== undefined ? ` · 수수료 ${x.feeRate}%` : ""}</td>
+          <td>${x.mode === "fixed" ? `${money.format(x.price)}원${x.vatMode === "excluded" ? "(VAT별도)" : x.vatMode === "included" ? "(VAT포함)" : ""}` : x.mode ? `${h((ss.pricing.modes || {})[x.mode])} ${x.rate}%` : ""}${x.feeRate !== undefined ? ` · 수수료 ${x.feeRate}%` : ""}${x.boxQty ? `${x.mode || x.feeRate !== undefined ? " · " : ""}박스 ${money.format(x.boxQty)}개 ${money.format(x.boxPrice)}원${x.boxCode ? ` (${h(x.boxCode)})` : ""}` : ""}</td>
           <td>${x.from || x.to ? `${h(x.from || "")}~${h(x.to || "")}` : "상시"}</td>
           <td class="muted" style="font-size:11px">${h(x.source || "")}${x.active === false ? " · 해제됨" : ""}</td>
           <td>${canEdit && x.active !== false ? `<button data-pricing-ex-off="${h(x.id)}">해제</button>` : ""}</td></tr>`).join("") || `<tr><td colspan="5" class="empty">예외가 없습니다.</td></tr>`}</tbody>
@@ -16241,7 +16279,8 @@ function bindPricing() {
   app.querySelector("[data-pricing-ex-form]")?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const f = formObject(event.currentTarget);
-    const body = { channelId: ss.pricingSel, itemRef: f.itemRef, mode: f.mode, vatMode: f.vatMode, from: f.from, to: f.to, note: f.note, feeRate: f.feeRate };
+    const body = { channelId: ss.pricingSel, itemRef: f.itemRef, mode: f.mode, vatMode: f.vatMode, from: f.from, to: f.to, note: f.note, feeRate: f.feeRate,
+      boxQty: f.boxQty, boxPrice: f.boxPrice, boxCode: f.boxCode, boxName: f.boxName };
     if (f.mode === "fixed") body.price = f.value; else if (f.mode) body.rate = f.value;
     try {
       await api("/api/pricing/exceptions", { method: "POST", body });
