@@ -16005,9 +16005,11 @@ function bindSales() {
     const d = readDraft();
     // 거래처에 연결된 판매처가 있으면 같이 고른다(판매처 가격 › 판매처 설정의 '거래처').
     const linked = (ss.pricing?.channels || []).filter((c) => c.active !== false && c.partnerId && c.partnerId === d.partnerId);
-    if (!d.salesChannelId && linked.length === 1) d.salesChannelId = linked[0].id;
+    const changed = !d.salesChannelId && linked.length === 1;
+    if (changed) d.salesChannelId = linked[0].id;
     ss.draft = d;
     renderApp();
+    if (changed) repriceAll();
   });
   app.querySelector("[data-sales-channel]")?.addEventListener("change", () => {
     const d = readDraft();
@@ -16015,33 +16017,71 @@ function bindSales() {
     if (ch?.partnerId && !d.partnerId) d.partnerId = ch.partnerId;
     ss.draft = d;
     renderApp();
+    repriceAll();
   });
   app.querySelector("[data-sl-add]")?.addEventListener("click", () => { const d = readDraft(); d.lines.push({}); ss.draft = d; renderApp(); });
-  // 품목을 고르면 예전 단가를 채운다.
-  app.querySelectorAll("[data-sl-name]").forEach((el) => el.addEventListener("change", async () => {
-    const d = readDraft();
-    const gross = salesOrderGross(d);
-    const hint = salesItemHints(d.partnerId).get(el.value.trim());
-    const i = Number(el.dataset.slName);
-    // 품목이 바뀌면 예전 품목의 연결·박스 정보는 버린다.
-    if (d.lines[i].perBox) d.lines[i].price = "";
-    Object.assign(d.lines[i], { box: null, perBox: 0, baseItemName: "", boxCode: "", materialId: "" });
-    // 판매처를 골랐으면 판매처 가격 체계에서 먼저 찾는다.
-    if (d.salesChannelId && el.value.trim()) {
-      try {
-        const q = new URLSearchParams({ channelId: d.salesChannelId, itemName: el.value.trim(), date: d.orderDate || "" });
-        const r = await api(`/api/pricing/lookup?${q}`);
-        if (r.found && !d.lines[i].price) {
-          d.lines[i].price = gross ? r.gross : r.supply;
-          d.lines[i].priceNote = `판매처 가격 · ${r.note}`;
-        }
-        if (r.box) d.lines[i].box = { ...r.box, unitPrice: r.found ? (gross ? r.gross : r.supply) : 0 };
-      } catch { /* fall back to past statements */ }
-    }
-    if (hint && !d.lines[i].price && hint.unitPrice != null) d.lines[i].price = gross ? (hint.grossUnitPrice || hint.unitPrice) : hint.unitPrice;
-    if (hint) d.lines[i].materialId = hint.materialId || "";
-    ss.draft = d;
+  // 판매처 가격 찾기. 값을 받는 동안 사람이 다른 칸(수량 등)을 고칠 수 있어, 결과는 그때의
+  // 화면 상태(readDraft)에 얹는다 — 찾기 전 상태로 덮으면 방금 적은 수량이 지워진다.
+  const lookupPrice = async (channelId, name, date) => {
+    if (!channelId || !name) return null;
+    try {
+      return await api(`/api/pricing/lookup?${new URLSearchParams({ channelId, itemName: name, date: date || "" })}`);
+    } catch { return null; }
+  };
+  // 가격을 받아 다시 그릴 때 입력 중이던 칸(수량 등)의 커서를 그대로 둔다.
+  const renderKeepFocus = () => {
+    const a = document.activeElement;
+    const key = a && ["slQty", "slPrice", "slName"].find((k) => a.dataset?.[k] !== undefined);
+    const sel = key ? `[data-${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}="${a.dataset[key]}"]` : "";
+    const pos = key ? [a.selectionStart, a.selectionEnd] : null;
     renderApp();
+    if (!sel) return;
+    const el = app.querySelector(sel);
+    if (!el) return;
+    el.focus();
+    try { el.setSelectionRange(...pos); } catch { /* number inputs */ }
+  };
+  const applyLookup = (line, r, gross, { override }) => {
+    if (r?.found && (override || !line.price)) {
+      line.price = gross ? r.gross : r.supply;
+      line.priceNote = `판매처 가격 · ${r.note}`;
+    }
+    line.box = r?.box ? { ...r.box, unitPrice: r.found ? (gross ? r.gross : r.supply) : 0 } : null;
+  };
+  // 판매처가 정해지거나 바뀌면 이미 적은 품목의 단가를 그 판매처 가격으로 다시 매긴다(박스 줄 제외).
+  const repriceAll = async () => {
+    const before = readDraft();
+    if (!before?.salesChannelId) return;
+    const results = await Promise.all(before.lines.map((l) => (l.itemName && !l.perBox ? lookupPrice(before.salesChannelId, l.itemName, before.orderDate) : null)));
+    const d = readDraft();
+    if (!d || d.salesChannelId !== before.salesChannelId) return;
+    const gross = salesOrderGross(d);
+    d.lines.forEach((l, i) => { if (results[i] && l.itemName === before.lines[i]?.itemName && !l.perBox) applyLookup(l, results[i], gross, { override: true }); });
+    ss.draft = d;
+    renderKeepFocus();
+  };
+  // 품목을 고르면 판매처 가격 → 지난 명세서 단가 순서로 채운다.
+  app.querySelectorAll("[data-sl-name]").forEach((el) => el.addEventListener("change", async () => {
+    const i = Number(el.dataset.slName);
+    const name = el.value.trim();
+    const first = readDraft();
+    const r = await lookupPrice(first.salesChannelId, name, first.orderDate);
+    const d = readDraft();
+    if (!d?.lines?.[i] || d.lines[i].itemName !== name) return;
+    const gross = salesOrderGross(d);
+    const line = d.lines[i];
+    // 품목이 바뀌면 예전 품목의 연결·박스 정보는 버린다.
+    if (line.perBox || line.lookedUpFor !== name) { if (line.perBox || line.priceNote) line.price = ""; line.priceNote = ""; }
+    Object.assign(line, { box: null, perBox: 0, baseItemName: "", boxCode: "", materialId: "", lookedUpFor: name });
+    applyLookup(line, r, gross, { override: false });
+    const hint = salesItemHints(d.partnerId).get(name);
+    if (hint && !line.price && hint.unitPrice != null) {
+      line.price = gross ? (hint.grossUnitPrice || hint.unitPrice) : hint.unitPrice;
+      line.priceNote = "지난 명세서·품목 단가";
+    }
+    if (hint) line.materialId = hint.materialId || "";
+    ss.draft = d;
+    renderKeepFocus();
   }));
   app.querySelectorAll("[data-sl-qty], [data-sl-price]").forEach((el) => el.addEventListener("change", () => {
     const d = readDraft();
