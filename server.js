@@ -16,6 +16,7 @@ import { cafe24OrdersToRows, compareRows } from "./lib/cafe24-rows.mjs";
 import { buildRequestDrafts, findShippedAwaiting, planPrepare } from "./lib/cafe24-collect.mjs";
 import * as shipNotify from "./lib/ship-notify.mjs";
 import * as shipForm from "./lib/ship-form.mjs";
+import * as sellmateOrder from "./lib/sellmate-order-form.mjs";
 import * as teamAlerts from "./lib/team-alerts.mjs";
 import * as mailer from "./lib/mailer.mjs";
 import { createProductSyncService } from "./lib/product-sync-service.mjs";
@@ -6561,6 +6562,7 @@ function sanitizeDeliveryPlace(raw) {
     address: String(source.address || "").trim(),
     contactName: String(source.contactName || "").trim(),
     contactPhone: String(source.contactPhone || "").trim(),
+    ...(source.zipcode ? { zipcode: String(source.zipcode).trim().slice(0, 10) } : {}),
     note: String(source.note || "").trim()
   };
 }
@@ -15413,7 +15415,7 @@ async function routeApi(req, res, url) {
         o.salesChannelId = ch?.id || "";
         if (ch) o.channel = ch.name;
       }
-      for (const key of ["title", "channel", "memo", "businessUnit", "issuerPartnerId"]) {
+      for (const key of ["title", "channel", "memo", "businessUnit", "issuerPartnerId", "deliveryMessage"]) {
         if (key === "channel" && o.salesChannelId && "salesChannelId" in body) continue;
         if (key in body) o[key] = String(body[key] ?? "").trim().slice(0, key === "memo" ? 2000 : 200);
       }
@@ -15438,6 +15440,30 @@ async function routeApi(req, res, url) {
         invoiceStatuses: sales.INVOICE_STATUSES,
         sendMethods: sales.SEND_METHODS,
         receivables: sales.receivables(list, kstToday())
+      });
+      return;
+    }
+
+    // 셀메이트 발주등록 파일. ids=주문id,주문id — 같은 파일에 여러 주문을 담을 수 있다.
+    if (pathname === "/api/sales/sellmate.xlsx" && method === "GET") {
+      const ids = String(url.searchParams.get("ids") || "").split(",").map((x) => x.trim()).filter(Boolean);
+      const all = await erp.list("salesOrders");
+      const picked = ids.map((x) => all.find((o) => o.id === x)).filter(Boolean);
+      if (!picked.length) { sendJson(res, 400, { error: "주문을 고르세요." }); return; }
+      // 상품코드: 바코드 → 판매처 가격 품목(NPB 바코드·단가표 코드) → 우리 품목코드.
+      const matById = new Map((db.materials || []).map((m) => [m.id, m]));
+      const itemsByName = new Map(pricingItems(db).filter((it) => it.code).map((it) => [normalizeItemKey("", it.name), it.code]));
+      const codeOf = (l) => {
+        const m = matById.get(l.materialId);
+        return String(m?.barcode || "").trim() || itemsByName.get(normalizeItemKey("", l.itemName)) || String(l.itemCode || m?.code || "").trim();
+      };
+      const supplierOf = (o) => db.partners.find((p) => p.id === o.partnerId)?.name || o.partnerName || "";
+      const { rows, skipped } = sellmateOrder.buildSellmateOrderRows(picked, { supplierOf, codeOf });
+      if (!rows.length) { sendJson(res, 400, { error: `내보낼 품목이 없습니다. ${skipped.join(" / ")}` }); return; }
+      const buffer = await buildRowsXlsx("주문서 양식", sellmateOrder.SELLMATE_ORDER_HEADERS, rows);
+      const suppliers = [...new Set(picked.map(supplierOf).filter(Boolean))];
+      sendBuffer(res, 200, buffer, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", {
+        "content-disposition": contentDisposition(sellmateOrder.sellmateFileName(suppliers.length === 1 ? suppliers[0] : "여러곳"))
       });
       return;
     }

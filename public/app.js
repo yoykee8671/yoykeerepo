@@ -9592,6 +9592,28 @@ function npbLogisticsCost() {
     .reduce((sum, r) => sum + r.amount, 0);
 }
 
+// 셀메이트 발주등록 파일 받기. 실패하면 이유를 알림으로 보여 준다(JSON 화면으로 넘어가지 않게).
+async function salesSellmateDownload(ids) {
+  try {
+    const res = await fetch(`/api/sales/sellmate.xlsx?ids=${encodeURIComponent(ids.join(","))}`, { credentials: "same-origin" });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return showToast(err.error || "파일을 만들지 못했습니다.", "error");
+    }
+    const name = decodeURIComponent((res.headers.get("content-disposition") || "").match(/filename\*=UTF-8''([^;]+)/i)?.[1] || "셀메이트발주.xlsx");
+    const url = URL.createObjectURL(await res.blob());
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  } catch (error) {
+    showToast(error.message || "파일을 만들지 못했습니다.", "error");
+  }
+}
+
 async function npbDownloadXlsx(key) {
   try {
     const res = await fetch(`/api/npb/settlements/${encodeURIComponent(key)}/xlsx`, {
@@ -15773,14 +15795,17 @@ function renderSales() {
           ${can("sales", "create") ? `<button class="primary" data-sales-new>새 주문</button>` : ""}
         </div>
         <div class="table-wrap"><table class="compact sales-table" data-unit="원">
-          <thead><tr><th>번호</th><th>주문일</th><th>거래처</th><th>내용</th><th>금액</th><th>단계</th><th>다음 할 일</th></tr></thead>
+          <thead><tr><th><input type="checkbox" data-sales-pick-all aria-label="모두 고르기" ${rows.length && rows.every((o) => (ss.picked || []).includes(o.id)) ? "checked" : ""}></th><th>번호</th><th>주문일</th><th>거래처</th><th>내용</th><th>금액</th><th>단계</th><th>다음 할 일</th></tr></thead>
           <tbody>${rows.map((o) => `<tr class="${ss.selectedId === o.id ? "selected" : ""}" data-sales-open="${o.id}">
+            <td><input type="checkbox" data-sales-pick="${o.id}" ${(ss.picked || []).includes(o.id) ? "checked" : ""} aria-label="고르기"></td>
             <td><span class="code-tag">${h(o.code)}</span></td><td>${h(String(o.orderDate || "").slice(5))}</td>
             <td>${h(o.partnerName)}</td><td class="wrap">${h(o.title)}${o.statementNo ? `<br><span class="muted" style="font-size:11px">${h(o.statementNo)}</span>` : ""}</td>
             <td class="num">${money.format(o.total || 0)}${o.paid && o.remaining ? `<br><span class="muted" style="font-size:11px">남음 ${money.format(o.remaining)}</span>` : ""}</td>
             <td><span class="badge ${o.stage === "paid" ? "muted" : o.stage === "on_hold" ? "warn" : ""}">${h(labels[o.stage] || o.stage)}</span></td>
-            <td>${o.next ? `<span class="muted">${h(SALES_NEXT_LABEL[o.next] || "")}</span>` : ""}</td></tr>`).join("") || `<tr><td colspan="7" class="empty">해당하는 주문이 없습니다.</td></tr>`}</tbody>
+            <td>${o.next ? `<span class="muted">${h(SALES_NEXT_LABEL[o.next] || "")}</span>` : ""}</td></tr>`).join("") || `<tr><td colspan="8" class="empty">해당하는 주문이 없습니다.</td></tr>`}</tbody>
         </table></div>
+        <div class="toolbar"><button data-sales-sellmate ${(ss.picked || []).length ? "" : "disabled"}>셀메이트 발주파일 받기${(ss.picked || []).length ? ` (${ss.picked.length}건)` : ""}</button>
+          <span class="muted">고른 주문을 한 파일로 받습니다. 주문번호(SO-…)로 셀메이트가 중복을 거릅니다.</span></div>
       </div>
       <div class="panel">${ss.selectedId ? renderSalesDetail() : renderSalesForm()}</div>
     </section>`;
@@ -15815,6 +15840,10 @@ function renderSalesForm() {
           <div><label>주문 경로</label><input name="channel" value="${h(d.channel || "")}" placeholder="전화 / 카톡 / 메일 / 발주서"></div>
           <div><label>납품지</label><input name="deliveryPlaceName" list="sales-dp" value="${h(d.deliveryPlaceName || "")}">
             <datalist id="sales-dp">${(state.deliveryPlaces || []).map((p) => `<option value="${h(p.name)}">`).join("")}</datalist></div>
+        </div>
+        <div class="field two">
+          <div><label>우편번호 <span class="muted" style="font-weight:400">(셀메이트 파일용·선택)</span></label><input name="zipcode" value="${h(d.zipcode || "")}" inputmode="numeric"></div>
+          <div><label>배송메세지 <span class="muted" style="font-weight:400">(셀메이트 파일용)</span></label><input name="deliveryMessage" value="${h(d.deliveryMessage || "")}"></div>
         </div>
         <div class="field">
           <label>품목 <span class="muted" style="font-weight:400">(${gross ? "단가는 부가세 포함" : "단가는 부가세 별도"} · 예전 명세서 품목을 고르면 단가가 채워집니다)</span></label>
@@ -15851,6 +15880,7 @@ function renderSalesDetail() {
     <div class="panel-body">
       <p><strong>${money.format(o.total || 0)}원</strong> <span class="muted">(공급가 ${money.format(o.subtotal || 0)} + 부가세 ${money.format(o.vat || 0)})</span><br>
         <span class="muted">${h(o.title)} · 주문일 ${h(o.orderDate || "")}${o.dueDate ? ` · 입금기한 ${h(o.dueDate)}` : ""}</span></p>
+      <p class="muted">셀메이트 발주등록 <button data-sales-sellmate-one="${h(o.id)}">파일 받기</button> · 주문번호 ${h(o.code)} 로 올라갑니다${o.deliveryPlace?.address ? "" : ` · <span class="danger-text">받는 분 주소 없음</span>`}</p>
       ${step("statement", "명세서", o.statementId
         ? `${h(o.statementNo)} <a href="/api/purchase-orders/${h(o.statementId)}/excel">엑셀</a> · <a href="/api/purchase-orders/${h(o.statementId)}/pdf" target="_blank">PDF</a>`
         : can("sales", "edit") ? `<button class="primary" data-sales-step="statement">명세서 만들기</button>` : "")}
@@ -15909,8 +15939,33 @@ function bindSales() {
   app.querySelectorAll("[data-sales-filter]").forEach((b) => b.addEventListener("click", () => { ss.filter = b.dataset.salesFilter; renderApp(); }));
   app.querySelector("[data-sales-new]")?.addEventListener("click", () => { ss.selectedId = ""; ss.draft = null; renderApp(); });
   app.querySelector("[data-sales-close]")?.addEventListener("click", () => { ss.selectedId = ""; renderApp(); });
-  app.querySelectorAll("[data-sales-open]").forEach((tr) => tr.addEventListener("click", () => { ss.selectedId = tr.dataset.salesOpen; renderApp(); }));
-  app.querySelector("[data-sales-partner]")?.addEventListener("change", () => { ss.draft = readDraft(); renderApp(); });
+  app.querySelectorAll("[data-sales-open]").forEach((tr) => tr.addEventListener("click", (e) => {
+    if (e.target.closest("[data-sales-pick]")) return;
+    ss.selectedId = tr.dataset.salesOpen; renderApp();
+  }));
+  app.querySelectorAll("[data-sales-pick]").forEach((cb) => cb.addEventListener("change", () => {
+    const set = new Set(ss.picked || []);
+    if (cb.checked) set.add(cb.dataset.salesPick); else set.delete(cb.dataset.salesPick);
+    ss.picked = [...set];
+    renderApp();
+  }));
+  app.querySelector("[data-sales-pick-all]")?.addEventListener("change", (e) => {
+    ss.picked = e.target.checked ? [...app.querySelectorAll("[data-sales-pick]")].map((cb) => cb.dataset.salesPick) : [];
+    renderApp();
+  });
+  app.querySelector("[data-sales-sellmate]")?.addEventListener("click", () => {
+    if (!(ss.picked || []).length) return;
+    salesSellmateDownload(ss.picked);
+  });
+  app.querySelector("[data-sales-sellmate-one]")?.addEventListener("click", (e) => salesSellmateDownload([e.currentTarget.dataset.salesSellmateOne]));
+  app.querySelector("[data-sales-partner]")?.addEventListener("change", () => {
+    const d = readDraft();
+    // 거래처에 연결된 판매처가 있으면 같이 고른다(판매처 가격 › 판매처 설정의 '거래처').
+    const linked = (ss.pricing?.channels || []).filter((c) => c.active !== false && c.partnerId && c.partnerId === d.partnerId);
+    if (!d.salesChannelId && linked.length === 1) d.salesChannelId = linked[0].id;
+    ss.draft = d;
+    renderApp();
+  });
   app.querySelector("[data-sales-channel]")?.addEventListener("change", () => {
     const d = readDraft();
     const ch = (ss.pricing?.channels || []).find((c) => c.id === d.salesChannelId);
@@ -15948,14 +16003,15 @@ function bindSales() {
     const d = readDraft();
     const partner = (state.partners || []).find((p) => p.id === d.partnerId);
     const gross = salesGrossMode(partner);
-    const dp = (state.deliveryPlaces || []).find((p) => p.name === d.deliveryPlaceName) || (d.deliveryPlaceName ? { name: d.deliveryPlaceName } : null);
+    const dpBase = (state.deliveryPlaces || []).find((p) => p.name === d.deliveryPlaceName) || (d.deliveryPlaceName ? { name: d.deliveryPlaceName } : null);
+    const dp = dpBase && d.zipcode ? { ...dpBase, zipcode: d.zipcode } : dpBase;
     const lineItems = d.lines.filter((l) => l.itemName && l.quantity).map((l) => ({
       itemName: l.itemName, quantity: l.quantity, materialId: l.materialId || "",
       unitPrice: gross ? Math.round(Number(l.price || 0) / 1.1) : Number(l.price || 0),
       grossUnitPrice: gross ? Number(l.price || 0) : Math.round(Number(l.price || 0) * 1.1)
     }));
     try {
-      const res = await api("/api/sales", { method: "POST", body: { partnerId: d.partnerId, salesChannelId: d.salesChannelId || "", orderDate: d.orderDate, dueDate: d.dueDate, channel: d.channel, memo: d.memo, deliveryPlace: dp, lineItems } });
+      const res = await api("/api/sales", { method: "POST", body: { partnerId: d.partnerId, salesChannelId: d.salesChannelId || "", orderDate: d.orderDate, dueDate: d.dueDate, channel: d.channel, memo: d.memo, deliveryMessage: d.deliveryMessage || "", deliveryPlace: dp, lineItems } });
       ss.draft = null;
       ss.selectedId = res.order.id;
       showToast(`${res.order.code} 주문을 등록했습니다. 이어서 명세서를 만드세요.`);
