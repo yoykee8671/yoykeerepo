@@ -6582,7 +6582,7 @@ function sanitizeDeliveryPlace(raw) {
     address: String(source.address || "").trim(),
     contactName: String(source.contactName || "").trim(),
     contactPhone: String(source.contactPhone || "").trim(),
-    ...(source.zipcode ? { zipcode: String(source.zipcode).trim().slice(0, 10) } : {}),
+    zipcode: String(source.zipcode || "").trim().slice(0, 10),
     note: String(source.note || "").trim()
   };
 }
@@ -16466,6 +16466,7 @@ async function routeApi(req, res, url) {
     const deliveryPlace = {
       id: id("delivery"),
       name,
+      zipcode: String(body.zipcode || "").trim().slice(0, 10),
       address: String(body.address || "").trim(),
       contactName: String(body.contactName || "").trim(),
       contactPhone: String(body.contactPhone || "").trim(),
@@ -16500,8 +16501,8 @@ async function routeApi(req, res, url) {
       }
       deliveryPlace.name = name;
     }
-    for (const key of ["address", "contactName", "contactPhone", "note"]) {
-      if (key in body) deliveryPlace[key] = String(body[key] || "").trim();
+    for (const key of ["zipcode", "address", "contactName", "contactPhone", "note"]) {
+      if (key in body) deliveryPlace[key] = String(body[key] || "").trim().slice(0, key === "zipcode" ? 10 : 2000);
     }
     if ("stockLocation" in body) deliveryPlace.stockLocation = stockLocationsOf(db).some((l) => l.key === body.stockLocation) ? body.stockLocation : "";
     deliveryPlace.updatedAt = now();
@@ -16528,11 +16529,11 @@ async function routeApi(req, res, url) {
     return;
   }
 
-  const DELIVERY_PLACE_EXPORT_HEADERS = ["ID", "우프코드", "납품지명", "주소", "담당자명", "전화번호", "메모"];
+  const DELIVERY_PLACE_EXPORT_HEADERS = ["ID", "우프코드", "납품지명", "우편번호", "주소", "담당자명", "전화번호", "메모"];
 
   if (pathname === "/api/delivery-places/export" && method === "GET") {
     const blank = url.searchParams.get("mode") === "blank";
-    const rows = blank ? [] : (db.deliveryPlaces || []).map((d) => [d.id, d.code || "", d.name, d.address, d.contactName, d.contactPhone, d.note]);
+    const rows = blank ? [] : (db.deliveryPlaces || []).map((d) => [d.id, d.code || "", d.name, d.zipcode || "", d.address, d.contactName, d.contactPhone, d.note]);
     const buffer = await buildRowsXlsx("납품지", DELIVERY_PLACE_EXPORT_HEADERS, rows);
     sendBuffer(res, 200, buffer, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
       { "content-disposition": contentDisposition(blank ? "납품지_양식.xlsx" : "납품지.xlsx") });
@@ -16565,7 +16566,9 @@ async function routeApi(req, res, url) {
         address: String(row["주소"] || "").trim(),
         contactName: String(row["담당자명"] || "").trim(),
         contactPhone: String(row["전화번호"] || "").trim(),
-        note: String(row["메모"] || "").trim()
+        note: String(row["메모"] || "").trim(),
+        // 예전 양식(우편번호 열 없음)으로 올리면 기존 우편번호를 지우지 않는다.
+        ...("우편번호" in row ? { zipcode: String(row["우편번호"] ?? "").trim().slice(0, 10) } : {})
       };
       // /api/delivery-places POST와 같은 규칙: ID가 없으면 이름으로 기존
       // 항목을 먼저 찾는다 -- 그래야 발주서 화면의 "이 납품장소 저장"
