@@ -14273,6 +14273,10 @@ async function routeApi(req, res, url) {
     }
     if (owner || can(actor, "sales", "view")) {
       const so = await erp.list("salesOrders").catch(() => []);
+      if (owner || can(actor, "sales", "invoice")) {
+        push("invoiceWait", "계산서 발행 대기", so.filter((o) => o.invoice?.status === "requested" && !["cancelled", "on_hold"].includes(sales.deriveStage(o))),
+          (o) => o.total, { tab: "trade", sub: "sales", filter: "invoiceWait" }, "warn");
+      }
       push("salesLate", "입금기한 지난 판매 미수", so.filter((o) => o.dueDate && o.dueDate < kstToday() && sales.remaining(o) > 0 && !["cancelled", "on_hold"].includes(sales.deriveStage(o))), (o) => sales.remaining(o), { tab: "trade", sub: "sales" }, "danger");
     }
     if (owner || can(actor, "cash", "edit")) {
@@ -15460,8 +15464,13 @@ async function routeApi(req, res, url) {
 
     if (pathname === "/api/sales" && method === "GET") {
       const list = (await erp.list("salesOrders")).map(decorate);
+      // 계산서 발행 담당자 후보: 판매 '계산서 발행' 권한이 있는 사람.
+      const invoiceAssignees = db.admins.filter((a) => a.isActive !== false && (a.role === "owner" || can(a, "sales", "invoice")))
+        .map((a) => ({ id: a.id, name: a.name || a.email }));
       sendJson(res, 200, {
         orders: list,
+        invoiceAssignees,
+        invoiceAssigneeId: (await erp.get("settings", "salesInvoice"))?.assigneeId || "",
         stages: sales.SALES_STAGES,
         stageLabels: sales.SALES_STAGE_LABELS,
         invoiceTypes: sales.INVOICE_TYPES,
@@ -15578,7 +15587,19 @@ async function routeApi(req, res, url) {
           requestedAt: now(),
           requestedBy: who.name
         };
-        log(o, "청구·계산서 요청", type);
+        // 발행 담당자(2026-12-10 사용자: 지금은 김예빈). 고른 사람을 다음 요청의 기본값으로 기억한다.
+        const assignee = db.admins.find((a) => a.id === body.assigneeId && a.isActive !== false);
+        if (assignee) {
+          Object.assign(o.invoice, { assigneeId: assignee.id, assigneeName: assignee.name || assignee.email || "" });
+          await erp.put("settings", { ...((await erp.get("settings", "salesInvoice")) || {}), id: "salesInvoice", assigneeId: assignee.id });
+        }
+        log(o, "청구·계산서 요청", [type, assignee ? `담당 ${o.invoice.assigneeName}` : ""].filter(Boolean).join(" · "));
+        if (o.invoice.status === "requested") {
+          const partner = db.partners.find((p) => p.id === o.partnerId);
+          pushNotice("invoice_request", { code: o.code, partnerName: partner?.name || o.partnerName || "", type, total: o.total, title: o.title,
+            email: o.invoice.email, content: o.invoice.content, dueDate: o.invoice.dueDate, assignee: o.invoice.assigneeName || "", by: who.name },
+          { type: "salesOrder", id: o.id }, { teamSend: body.teamSend === true });
+        }
       } else if (step === "issue") {
         if (!o.invoice?.requestedAt) { sendJson(res, 400, { error: "계산서 요청이 먼저 필요합니다." }); return; }
         o.invoice = { ...o.invoice, status: "issued", issuedAt: dateOnly(body.date) || kstToday(), issuedBy: who.name };

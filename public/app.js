@@ -1556,7 +1556,7 @@ function renderMultiFilter({ key, title, allLabel, options, selectedValues }) {
 function renderTodo() {
   const t = state.todo;
   if (!t) return `<section class="panel todo-panel"><div class="panel-head"><h2>오늘 할 일</h2></div><div class="panel-body"><p class="muted">불러오는 중…</p></div></section>`;
-  const cards = t.items.map((it) => `<button type="button" class="todo-card ${it.tone ? `tone-${h(it.tone)}` : ""}" ${it.go.modal ? `data-todo-modal="${h(it.go.modal)}"` : `data-todo-go="${h(it.go.tab)}${it.go.sub ? `:${h(it.go.sub)}` : ""}"`}>
+  const cards = t.items.map((it) => `<button type="button" class="todo-card ${it.tone ? `tone-${h(it.tone)}` : ""}" ${it.go.modal ? `data-todo-modal="${h(it.go.modal)}"` : `data-todo-go="${h(it.go.tab)}${it.go.sub ? `:${h(it.go.sub)}` : ""}${it.go.filter ? `:${h(it.go.filter)}` : ""}"`}>
       <span class="todo-label">${h(it.label)}</span>
       <strong>${it.count != null ? `${money.format(it.count)}건` : "확인"}</strong>
       ${it.amount != null ? `<span class="todo-amount">${money.format(Math.round(it.amount))}원</span>` : ""}</button>`).join("");
@@ -1573,9 +1573,10 @@ function bindTodo() {
   app.querySelectorAll("[data-todo-modal]").forEach((b) => b.addEventListener("click", () => { if (b.dataset.todoModal === "receipts") openReceipts(); }));
   bindReceiptsModal();
   app.querySelectorAll("[data-todo-go]").forEach((b) => b.addEventListener("click", () => {
-    const [tab, sub] = b.dataset.todoGo.split(":");
+    const [tab, sub, filter] = b.dataset.todoGo.split(":");
     state.tab = tab;
     if (tab === "trade") tradeState();
+    if (sub === "sales" && filter) { const ss = salesState(); ss.view = "orders"; ss.filter = filter; ss.selectedId = ""; }
     const conf = TAB_SUBMENUS[tab];
     if (sub && conf) state[conf.stateKey].screen = sub;
     state.todo = null;
@@ -15856,9 +15857,11 @@ function renderSales() {
   const rec = meta.receivables || [];
   const recTotal = rec.reduce((s, r) => s + r.remaining, 0);
   const recOver = rec.filter((r) => r.overdue).reduce((s, r) => s + r.remaining, 0);
-  const filters = [["open", "진행 중"], ...(meta.stages || []), ["on_hold", "보류"], ["cancelled", "취소"], ["all", "전체"]];
+  const invoiceWait = ss.list.filter((o) => o.invoice?.status === "requested" && !["cancelled", "on_hold"].includes(o.stage)).length;
+  const filters = [["open", "진행 중"], ...(meta.stages || []), ["invoiceWait", `계산서 대기${invoiceWait ? ` ${invoiceWait}` : ""}`], ["on_hold", "보류"], ["cancelled", "취소"], ["all", "전체"]];
   const rows = ss.list
-    .filter((o) => ss.filter === "all" || (ss.filter === "open" ? !["paid", "cancelled"].includes(o.stage) : o.stage === ss.filter))
+    .filter((o) => ss.filter === "all" || (ss.filter === "invoiceWait" ? o.invoice?.status === "requested" && !["cancelled", "on_hold"].includes(o.stage)
+      : ss.filter === "open" ? !["paid", "cancelled"].includes(o.stage) : o.stage === ss.filter))
     .sort((a, b) => String(b.orderDate || "").localeCompare(String(a.orderDate || "")) || String(b.createdAt).localeCompare(String(a.createdAt)));
   return `
     ${head}
@@ -15869,7 +15872,7 @@ function renderSales() {
     <section class="layout">
       <div class="panel">
         <div class="panel-head">
-          <div class="npb-subnav" style="margin:0">${filters.filter(([k]) => ["open", "on_hold", "cancelled", "all"].includes(k)).map(([k, l]) => `<button class="npb-subtab ${ss.filter === k ? "active" : ""}" data-sales-filter="${k}">${l}</button>`).join("")}</div>
+          <div class="npb-subnav" style="margin:0">${filters.filter(([k]) => ["open", "invoiceWait", "on_hold", "cancelled", "all"].includes(k)).map(([k, l]) => `<button class="npb-subtab ${ss.filter === k ? "active" : ""}" data-sales-filter="${k}">${l}</button>`).join("")}</div>
           ${can("sales", "create") ? `<button class="primary" data-sales-new>새 주문</button>` : ""}
         </div>
         <div class="table-wrap"><table class="compact sales-table" data-unit="원">
@@ -15966,13 +15969,16 @@ function renderSalesDetail() {
         : o.statementId && can("sales", "edit") ? `<select data-sales-send-method>${(meta.sendMethods || []).map((m) => `<option>${h(m)}</option>`).join("")}</select> <button data-sales-step="send">전달했음</button>` : "")}
       ${step("invoiced", "청구·계산서", o.invoice?.requestedAt
         ? `${h(o.invoice.type)} · <span class="badge ${o.invoice.status === "issued" ? "muted" : "warn"}">${h((meta.invoiceStatuses || {})[o.invoice.status] || o.invoice.status)}</span>
-           ${o.invoice.issuedAt ? ` ${h(o.invoice.issuedAt)} 발행` : ""}${o.invoice.email ? `<br><span class="muted">${h(o.invoice.email)}</span>` : ""}${o.invoice.content ? `<br><span class="muted">${h(o.invoice.content)}</span>` : ""}
+           ${o.invoice.assigneeName ? ` · 담당 ${h(o.invoice.assigneeName)}` : ""}${o.invoice.issuedAt ? ` ${h(o.invoice.issuedAt)} 발행` : ""}${o.invoice.email ? `<br><span class="muted">${h(o.invoice.email)}</span>` : ""}${o.invoice.content ? `<br><span class="muted">${h(o.invoice.content)}</span>` : ""}
            ${o.invoice.status === "requested" && can("sales", "invoice") ? `<br><button data-sales-step="issue">발행 완료</button>` : ""}`
         : o.sentAt && can("sales", "edit") ? `
           <div class="field two"><div><select data-sales-inv-type>${(meta.invoiceTypes || []).map((t) => `<option>${h(t)}</option>`).join("")}</select></div>
           <div><input type="date" data-sales-inv-due value="${h(o.dueDate || "")}" title="입금기한"></div></div>
           <input data-sales-inv-email value="${h(partner?.invoiceEmail || "")}" placeholder="발행용 이메일">
           <input data-sales-inv-content placeholder="발행내용(필요시)">
+          <div><label class="muted" style="font-size:12px">발행 담당자</label><select data-sales-inv-assignee><option value="">지정 안 함</option>
+            ${(meta.invoiceAssignees || []).map((a) => `<option value="${h(a.id)}" ${a.id === meta.invoiceAssigneeId ? "selected" : ""}>${h(a.name)}</option>`).join("")}</select></div>
+          <div data-sales-inv-team>${teamSendControls("invoice")}</div>
           <button data-sales-step="invoice">청구·계산서 요청</button>` : "")}
       ${step("paid", "입금 확인", `${(o.receipts || []).map((r) => `<div>${h(r.date)} ${money.format(r.amount)}원 ${r.memo ? `· ${h(r.memo)}` : ""}</div>`).join("")}
         ${o.remaining > 0 && o.stage !== "cancelled" && can("sales", "receive") ? `<div class="toolbar"><input data-sales-rcv-amount inputmode="numeric" value="${money.format(o.remaining)}" style="width:120px"><input type="date" data-sales-rcv-date value="${today}"><button data-sales-step="receive">입금 확인</button></div>` : ""}`)}
@@ -16174,7 +16180,8 @@ function bindSales() {
     const q = (sel) => app.querySelector(sel)?.value;
     const body = {};
     if (step === "send") body.method = q("[data-sales-send-method]");
-    if (step === "invoice") Object.assign(body, { type: q("[data-sales-inv-type]"), dueDate: q("[data-sales-inv-due]"), email: q("[data-sales-inv-email]"), content: q("[data-sales-inv-content]") });
+    if (step === "invoice") Object.assign(body, { type: q("[data-sales-inv-type]"), dueDate: q("[data-sales-inv-due]"), email: q("[data-sales-inv-email]"), content: q("[data-sales-inv-content]"),
+      assigneeId: q("[data-sales-inv-assignee]") || "", ...readTeamSend(app.querySelector("[data-sales-inv-team]")) });
     if (step === "receive") Object.assign(body, { amount: q("[data-sales-rcv-amount]"), date: q("[data-sales-rcv-date]") });
     if (step === "cancel") {
       if (!confirm("이 주문을 취소할까요?")) return;
