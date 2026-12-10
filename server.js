@@ -15516,6 +15516,17 @@ async function routeApi(req, res, url) {
       return;
     }
 
+    // 주문을 취소·삭제할 때 그 주문으로 만든 명세서도 지울지 사람이 고른다(2026-12-10 사용자).
+    const dropStatement = (o) => {
+      if (!o.statementId) return "";
+      const index = db.purchaseOrders.findIndex((p) => p.id === o.statementId);
+      if (index === -1) return "";
+      const [before] = db.purchaseOrders.splice(index, 1);
+      addAudit(db, actor, "delete", "purchaseOrder", before.id, `${before.docNo} 거래명세서 삭제 (판매 ${o.code} 취소·삭제)`, before, null);
+      return before.docNo;
+    };
+    const wantsDrop = (v) => v === true || v === "1" || v === "true";
+
     const stepMatch = pathname.match(/^\/api\/sales\/([^/]+)\/(statement|send|invoice|issue|receive|hold|cancel|reopen)$/);
     if (stepMatch && method === "POST") {
       const [, orderId, step] = stepMatch;
@@ -15588,7 +15599,13 @@ async function routeApi(req, res, url) {
         log(o, "보류", String(body.note || ""));
       } else if (step === "cancel") {
         o.cancelledAt = now();
-        log(o, "취소", String(body.note || ""));
+        const dropped = wantsDrop(body.deleteStatement) ? dropStatement(o) : "";
+        if (dropped) {
+          await writeDb(db);
+          delete o.statementId;
+          delete o.statementNo;
+        }
+        log(o, "취소", [String(body.note || ""), dropped ? `명세서 ${dropped} 삭제` : ""].filter(Boolean).join(" · "));
       } else if (step === "reopen") {
         delete o.onHold;
         delete o.cancelledAt;
@@ -15623,12 +15640,22 @@ async function routeApi(req, res, url) {
       if (!requirePermission(actor, res, "sales", "edit")) return;
       const o = await erp.get("salesOrders", one[1]);
       if (!o) { sendJson(res, 404, { error: "주문을 찾을 수 없습니다." }); return; }
-      if (o.statementId || (o.receipts || []).length) {
-        sendJson(res, 400, { error: "명세서나 입금 기록이 있는 주문은 지우지 말고 '취소'하세요." });
+      // 입금 기록이 있으면 돈 흐름이 끊기므로 지우지 않고 취소만 한다.
+      if ((o.receipts || []).length) {
+        sendJson(res, 400, { error: "입금 기록이 있는 주문은 지우지 말고 '취소'하세요." });
         return;
       }
+      const hasStatement = o.statementId && db.purchaseOrders.some((p) => p.id === o.statementId);
+      const choice = url.searchParams.get("deleteStatement");
+      if (hasStatement && choice === null) {
+        sendJson(res, 400, { error: "명세서를 같이 지울지 골라 주세요.", needStatementChoice: true, statementNo: o.statementNo });
+        return;
+      }
+      const dropped = hasStatement && wantsDrop(choice) ? dropStatement(o) : "";
+      addAudit(db, actor, "delete", "salesOrder", o.id, `판매 ${o.code} 삭제${dropped ? ` (명세서 ${dropped} 같이 삭제)` : hasStatement ? ` (명세서 ${o.statementNo} 남김)` : ""}`, o, null);
+      await writeDb(db);
       await erp.remove("salesOrders", o.id);
-      sendJson(res, 200, { ok: true });
+      sendJson(res, 200, { ok: true, statementDeleted: dropped });
       return;
     }
 

@@ -15741,6 +15741,12 @@ function bindCash() {
 // ===========================================================================
 // v2 판매 파이프라인 — 주문접수 → 명세서 → 업체전달 → 청구·계산서 → 입금확인
 // ===========================================================================
+// 주문으로 만든 명세서도 같이 지울지 묻는다. [확인] = 같이 삭제, [취소] = 명세서는 남김.
+function salesAskStatement(o) {
+  const issued = o.invoice?.status === "issued" ? "\n(이 주문은 계산서 발행까지 끝났습니다.)" : o.sentAt ? "\n(업체에 이미 전달한 명세서입니다.)" : "";
+  return confirm(`이 주문으로 만든 명세서 ${o.statementNo || ""}도 같이 삭제할까요?${issued}\n\n[확인] 명세서도 삭제\n[취소] 명세서는 남겨 두기`);
+}
+
 function salesState() {
   if (!state.sales) state.sales = { list: null, loading: false, filter: "open", selectedId: "", draft: null };
   return state.sales;
@@ -15974,6 +15980,7 @@ function renderSalesDetail() {
         ${can("sales", "edit") && !["paid", "cancelled", "on_hold"].includes(o.stage) ? `<button data-sales-step="hold">보류</button>` : ""}
         ${can("sales", "edit") && ["on_hold", "cancelled"].includes(o.stage) ? `<button data-sales-step="reopen">다시 진행</button>` : ""}
         ${can("sales", "edit") && !["paid", "cancelled"].includes(o.stage) ? `<button class="danger" data-sales-step="cancel">취소</button>` : ""}
+        ${can("sales", "edit") && !(o.receipts || []).length ? `<button class="danger" data-sales-delete="${h(o.id)}">삭제</button>` : ""}
       </div>
       ${(o.history || []).length ? `<details><summary class="muted">기록 ${o.history.length}건</summary>${o.history.map((x) => `<div class="muted" style="font-size:12px">${h(String(x.at).slice(0, 16).replace("T", " "))} · ${h(x.by)} · ${h(x.action)} ${x.note ? `· ${h(x.note)}` : ""}</div>`).join("")}</details>` : ""}
     </div>`;
@@ -16013,6 +16020,20 @@ function bindSales() {
   app.querySelectorAll("[data-sales-filter]").forEach((b) => b.addEventListener("click", () => { ss.filter = b.dataset.salesFilter; renderApp(); }));
   app.querySelector("[data-sales-new]")?.addEventListener("click", () => { ss.selectedId = ""; ss.draft = null; renderApp(); });
   app.querySelector("[data-sales-close]")?.addEventListener("click", () => { ss.selectedId = ""; renderApp(); });
+  app.querySelector("[data-sales-delete]")?.addEventListener("click", async (e) => {
+    const o = (ss.list || []).find((x) => x.id === e.currentTarget.dataset.salesDelete);
+    if (!o || !confirm(`${o.code} 주문을 삭제할까요? 되돌릴 수 없습니다.`)) return;
+    const q = o.statementId ? `?deleteStatement=${salesAskStatement(o) ? 1 : 0}` : "";
+    try {
+      const r = await api(`/api/sales/${encodeURIComponent(o.id)}${q}`, { method: "DELETE" });
+      ss.selectedId = "";
+      if (r.statementDeleted) state.purchaseOrders = (await api("/api/purchase-orders")).purchaseOrders;
+      showToast(`${o.code} 주문을 삭제했습니다.${r.statementDeleted ? ` 명세서 ${r.statementDeleted}도 삭제했습니다.` : ""}`);
+      await reload();
+    } catch (error) {
+      showToast(error.message || "삭제하지 못했습니다.", "error");
+    }
+  });
   app.querySelectorAll("[data-sales-open]").forEach((tr) => tr.addEventListener("click", (e) => {
     if (e.target.closest("[data-sales-pick]")) return;
     ss.selectedId = tr.dataset.salesOpen; renderApp();
@@ -16155,12 +16176,16 @@ function bindSales() {
     if (step === "send") body.method = q("[data-sales-send-method]");
     if (step === "invoice") Object.assign(body, { type: q("[data-sales-inv-type]"), dueDate: q("[data-sales-inv-due]"), email: q("[data-sales-inv-email]"), content: q("[data-sales-inv-content]") });
     if (step === "receive") Object.assign(body, { amount: q("[data-sales-rcv-amount]"), date: q("[data-sales-rcv-date]") });
-    if (step === "cancel" && !confirm("이 주문을 취소할까요?")) return;
+    if (step === "cancel") {
+      if (!confirm("이 주문을 취소할까요?")) return;
+      const o = (ss.list || []).find((x) => x.id === ss.selectedId);
+      if (o?.statementId) body.deleteStatement = salesAskStatement(o);
+    }
     if (step === "hold") { const note = prompt("보류 사유"); if (note === null) return; body.note = note; }
     try {
       await api(`/api/sales/${ss.selectedId}/${step}`, { method: "POST", body });
-      if (step === "statement") state.purchaseOrders = (await api("/api/purchase-orders")).purchaseOrders;
-      showToast("처리했습니다.");
+      if (step === "statement" || body.deleteStatement) state.purchaseOrders = (await api("/api/purchase-orders")).purchaseOrders;
+      showToast(body.deleteStatement ? "주문을 취소하고 명세서도 삭제했습니다." : "처리했습니다.");
       await reload();
     } catch (error) {
       showToast(error.message || "처리하지 못했습니다.", "error");
