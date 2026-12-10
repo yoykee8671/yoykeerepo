@@ -14273,6 +14273,10 @@ async function routeApi(req, res, url) {
     }
     if (owner || can(actor, "sales", "view")) {
       const so = await erp.list("salesOrders").catch(() => []);
+      if (owner || can(actor, "sales", "invoice")) {
+        push("invoiceWait", "계산서 발행 대기", so.filter((o) => o.invoice?.status === "requested" && !["cancelled", "on_hold"].includes(sales.deriveStage(o))),
+          (o) => o.total, { tab: "trade", sub: "sales", filter: "invoiceWait" }, "warn");
+      }
       push("salesLate", "입금기한 지난 판매 미수", so.filter((o) => o.dueDate && o.dueDate < kstToday() && sales.remaining(o) > 0 && !["cancelled", "on_hold"].includes(sales.deriveStage(o))), (o) => sales.remaining(o), { tab: "trade", sub: "sales" }, "danger");
     }
     if (owner || can(actor, "cash", "edit")) {
@@ -15460,8 +15464,13 @@ async function routeApi(req, res, url) {
 
     if (pathname === "/api/sales" && method === "GET") {
       const list = (await erp.list("salesOrders")).map(decorate);
+      // 계산서 발행 담당자 후보: 판매 '계산서 발행' 권한이 있는 사람.
+      const invoiceAssignees = db.admins.filter((a) => a.isActive !== false && (a.role === "owner" || can(a, "sales", "invoice")))
+        .map((a) => ({ id: a.id, name: a.name || a.email }));
       sendJson(res, 200, {
         orders: list,
+        invoiceAssignees,
+        invoiceAssigneeId: (await erp.get("settings", "salesInvoice"))?.assigneeId || "",
         stages: sales.SALES_STAGES,
         stageLabels: sales.SALES_STAGE_LABELS,
         invoiceTypes: sales.INVOICE_TYPES,
@@ -15516,6 +15525,17 @@ async function routeApi(req, res, url) {
       return;
     }
 
+    // 주문을 취소·삭제할 때 그 주문으로 만든 명세서도 지울지 사람이 고른다(2026-12-10 사용자).
+    const dropStatement = (o) => {
+      if (!o.statementId) return "";
+      const index = db.purchaseOrders.findIndex((p) => p.id === o.statementId);
+      if (index === -1) return "";
+      const [before] = db.purchaseOrders.splice(index, 1);
+      addAudit(db, actor, "delete", "purchaseOrder", before.id, `${before.docNo} 거래명세서 삭제 (판매 ${o.code} 취소·삭제)`, before, null);
+      return before.docNo;
+    };
+    const wantsDrop = (v) => v === true || v === "1" || v === "true";
+
     const stepMatch = pathname.match(/^\/api\/sales\/([^/]+)\/(statement|send|invoice|issue|receive|hold|cancel|reopen)$/);
     if (stepMatch && method === "POST") {
       const [, orderId, step] = stepMatch;
@@ -15567,7 +15587,19 @@ async function routeApi(req, res, url) {
           requestedAt: now(),
           requestedBy: who.name
         };
-        log(o, "청구·계산서 요청", type);
+        // 발행 담당자(2026-12-10 사용자: 지금은 김예빈). 고른 사람을 다음 요청의 기본값으로 기억한다.
+        const assignee = db.admins.find((a) => a.id === body.assigneeId && a.isActive !== false);
+        if (assignee) {
+          Object.assign(o.invoice, { assigneeId: assignee.id, assigneeName: assignee.name || assignee.email || "" });
+          await erp.put("settings", { ...((await erp.get("settings", "salesInvoice")) || {}), id: "salesInvoice", assigneeId: assignee.id });
+        }
+        log(o, "청구·계산서 요청", [type, assignee ? `담당 ${o.invoice.assigneeName}` : ""].filter(Boolean).join(" · "));
+        if (o.invoice.status === "requested") {
+          const partner = db.partners.find((p) => p.id === o.partnerId);
+          pushNotice("invoice_request", { code: o.code, partnerName: partner?.name || o.partnerName || "", type, total: o.total, title: o.title,
+            email: o.invoice.email, content: o.invoice.content, dueDate: o.invoice.dueDate, assignee: o.invoice.assigneeName || "", by: who.name },
+          { type: "salesOrder", id: o.id }, { teamSend: body.teamSend === true });
+        }
       } else if (step === "issue") {
         if (!o.invoice?.requestedAt) { sendJson(res, 400, { error: "계산서 요청이 먼저 필요합니다." }); return; }
         o.invoice = { ...o.invoice, status: "issued", issuedAt: dateOnly(body.date) || kstToday(), issuedBy: who.name };
@@ -15588,7 +15620,13 @@ async function routeApi(req, res, url) {
         log(o, "보류", String(body.note || ""));
       } else if (step === "cancel") {
         o.cancelledAt = now();
-        log(o, "취소", String(body.note || ""));
+        const dropped = wantsDrop(body.deleteStatement) ? dropStatement(o) : "";
+        if (dropped) {
+          await writeDb(db);
+          delete o.statementId;
+          delete o.statementNo;
+        }
+        log(o, "취소", [String(body.note || ""), dropped ? `명세서 ${dropped} 삭제` : ""].filter(Boolean).join(" · "));
       } else if (step === "reopen") {
         delete o.onHold;
         delete o.cancelledAt;
@@ -15623,12 +15661,22 @@ async function routeApi(req, res, url) {
       if (!requirePermission(actor, res, "sales", "edit")) return;
       const o = await erp.get("salesOrders", one[1]);
       if (!o) { sendJson(res, 404, { error: "주문을 찾을 수 없습니다." }); return; }
-      if (o.statementId || (o.receipts || []).length) {
-        sendJson(res, 400, { error: "명세서나 입금 기록이 있는 주문은 지우지 말고 '취소'하세요." });
+      // 입금 기록이 있으면 돈 흐름이 끊기므로 지우지 않고 취소만 한다.
+      if ((o.receipts || []).length) {
+        sendJson(res, 400, { error: "입금 기록이 있는 주문은 지우지 말고 '취소'하세요." });
         return;
       }
+      const hasStatement = o.statementId && db.purchaseOrders.some((p) => p.id === o.statementId);
+      const choice = url.searchParams.get("deleteStatement");
+      if (hasStatement && choice === null) {
+        sendJson(res, 400, { error: "명세서를 같이 지울지 골라 주세요.", needStatementChoice: true, statementNo: o.statementNo });
+        return;
+      }
+      const dropped = hasStatement && wantsDrop(choice) ? dropStatement(o) : "";
+      addAudit(db, actor, "delete", "salesOrder", o.id, `판매 ${o.code} 삭제${dropped ? ` (명세서 ${dropped} 같이 삭제)` : hasStatement ? ` (명세서 ${o.statementNo} 남김)` : ""}`, o, null);
+      await writeDb(db);
       await erp.remove("salesOrders", o.id);
-      sendJson(res, 200, { ok: true });
+      sendJson(res, 200, { ok: true, statementDeleted: dropped });
       return;
     }
 
