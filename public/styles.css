@@ -3252,3 +3252,10 @@ summary, .code-tag, .form-unfold, .form-fold, .npb-subtab, .th-sort, .file-butto
 /* 고객CS */
 .cs-item { display: block; padding: 4px 0; }
 .cs-log-body td { border-top: none; padding-top: 0; }
+
+/* 판매 주문 품목 줄: 금액 칸의 가격 근거 글이 길면(박스 단가 등) 줄바꿈해서 수량·단가 칸을 밀어내지 않게 한다. */
+.sales-lines .sales-line-note { display: block; font-size: 11px; line-height: 1.3; margin-top: 2px; white-space: normal; }
+.sales-lines td:first-child { min-width: 120px; white-space: normal; }
+.sales-lines th:nth-child(2), .sales-lines td:nth-child(2) { width: 62px; }
+.sales-lines th:nth-child(3), .sales-lines td:nth-child(3) { width: 96px; }
+.sales-lines th:nth-child(4), .sales-lines td:nth-child(4) { width: 84px; }
