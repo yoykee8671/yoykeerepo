@@ -15796,6 +15796,31 @@ function salesViewNav(ss) {
   return `<div class="npb-subnav">${[["orders", "주문"], ["pricing", "판매처 가격"]].map(([k, l]) => `<button class="npb-subtab ${(ss.view || "orders") === k ? "active" : ""}" data-sales-view="${k}">${l}</button>`).join("")}</div>`;
 }
 
+// 판매처 배송비 조건: 품목 합계가 기준 미만이면 '배송비' 줄을 붙이고, 넘으면 뗀다(서버 shippingFor 와 같은 규칙).
+// 배송비 줄을 사람이 고치면(금액·수량) 그 뒤로는 자동으로 건드리지 않는다 — 건별 수기 조정.
+function salesApplyShipping(d) {
+  const ch = (salesState().pricing?.channels || []).find((c) => c.id === d.salesChannelId);
+  const gross = salesOrderGross(d);
+  const idx = d.lines.findIndex((l) => l.isShipping);
+  const cur = idx >= 0 ? d.lines[idx] : null;
+  if (cur?.shipManual) return d;
+  const fee = Number(ch?.shipFee || 0);
+  const over = Number(ch?.shipFreeOver || 0);
+  const sum = d.lines.filter((l) => !l.isShipping).reduce((t, l) => t + Number(l.quantity || 0) * Number(l.price || 0), 0);
+  const base = ch?.shipBasis === "supply" ? (gross ? sum / 1.1 : sum) : (gross ? sum : sum * 1.1);
+  const need = fee > 0 && over > 0 && sum > 0 && base < over;
+  const lines = d.lines.filter((l) => !(l.isShipping && !l.shipManual));
+  if (need) {
+    const price = ch.vatMode === "excluded" ? (gross ? Math.round(fee * 1.1) : fee) : (gross ? fee : Math.round(fee / 1.1));
+    // 빈 줄 앞에 넣는다(빈 줄은 뒤에 남겨 다음 품목을 적을 수 있게).
+    const firstEmpty = lines.findIndex((l) => !l.itemName);
+    const ship = { itemName: "배송비", quantity: 1, price, isShipping: true, autoPrice: price,
+      priceNote: `판매처 배송비 · ${ch.shipBasis === "supply" ? "공급가액" : "최종결제액"} ${money.format(Math.round(base))}원 < ${money.format(over)}원 (금액을 고치면 수기로 고정)` };
+    if (firstEmpty >= 0) lines.splice(firstEmpty, 0, ship); else lines.push(ship);
+  }
+  return { ...d, lines };
+}
+
 // 판매처 박스 단가가 있는 품목을 박스 입수 이상 주문하면 '박스 n개 × 박스 가격' 줄과
 // 남는 낱개 줄로 나눈다(예: 130개 → 박스 1 + 낱개 30). 박스 가격은 입수로 나누어떨어지지 않을 수 있다.
 function salesSplitBoxes(d, gross) {
@@ -16062,8 +16087,8 @@ function bindSales() {
     const d = readDraft();
     if (!d || d.salesChannelId !== before.salesChannelId) return;
     const gross = salesOrderGross(d);
-    d.lines.forEach((l, i) => { if (results[i] && l.itemName === before.lines[i]?.itemName && !l.perBox) applyLookup(l, results[i], gross, { override: true }); });
-    ss.draft = d;
+    d.lines.forEach((l, i) => { if (results[i] && l.itemName === before.lines[i]?.itemName && !l.perBox && !l.isShipping) applyLookup(l, results[i], gross, { override: true }); });
+    ss.draft = salesApplyShipping(d);
     renderKeepFocus();
   };
   // 품목을 고르면 판매처 가격 → 지난 명세서 단가 순서로 채운다.
@@ -16086,12 +16111,18 @@ function bindSales() {
       line.priceNote = "지난 명세서·품목 단가";
     }
     if (hint) line.materialId = hint.materialId || "";
-    ss.draft = d;
+    ss.draft = salesApplyShipping(d);
     renderKeepFocus();
   }));
   app.querySelectorAll("[data-sl-qty], [data-sl-price]").forEach((el) => el.addEventListener("change", () => {
     const d = readDraft();
-    ss.draft = salesSplitBoxes(d, salesOrderGross(d));
+    const i = Number(el.dataset.slQty ?? el.dataset.slPrice);
+    const line = d.lines[i];
+    if (line?.isShipping && (Number(line.price || 0) !== Number(line.autoPrice || 0) || Number(line.quantity || 0) !== 1)) {
+      line.shipManual = true;
+      line.priceNote = "배송비 · 수기 조정";
+    }
+    ss.draft = salesApplyShipping(salesSplitBoxes(d, salesOrderGross(d)));
     renderApp();
   }));
   app.querySelector("[data-sales-form]")?.addEventListener("submit", async (event) => {
@@ -16103,6 +16134,7 @@ function bindSales() {
     const lineItems = d.lines.filter((l) => l.itemName && l.quantity).map((l) => ({
       itemName: l.itemName, quantity: l.quantity, materialId: l.materialId || "",
       ...(l.perBox ? { perBox: l.perBox, baseItemName: l.baseItemName, boxCode: l.boxCode || "", unit: "박스" } : {}),
+      ...(l.isShipping ? { isShipping: true } : {}),
       unitPrice: gross ? Math.round(Number(l.price || 0) / 1.1) : Number(l.price || 0),
       grossUnitPrice: gross ? Number(l.price || 0) : Math.round(Number(l.price || 0) * 1.1)
     }));
@@ -16203,7 +16235,7 @@ function renderPricing() {
   const types = p.types || {};
   const rows = (p.channels || []).map((c) => `<tr class="${ss.pricingSel === c.id ? "selected" : ""}" data-pricing-open="${c.id}">
     <td><span class="code-tag">${h(c.code || "")}</span></td><td>${h(c.name)}${c.active === false ? ' <span class="badge muted">중지</span>' : ""}</td>
-    <td>${c.pricingMode ? `${h(modes[c.pricingMode])}${c.rate ? ` ${c.rate}%` : ""}` : '<span class="badge warn">미지정</span>'}<br><span class="muted" style="font-size:11px">${h(types[c.type] || "")} · VAT ${c.vatMode === "excluded" ? "별도" : "포함"}${c.exceptionCount ? ` · 예외 ${c.exceptionCount}` : ""}</span></td>
+    <td>${c.pricingMode ? `${h(modes[c.pricingMode])}${c.rate ? ` ${c.rate}%` : ""}` : '<span class="badge warn">미지정</span>'}<br><span class="muted" style="font-size:11px">${h(types[c.type] || "")} · VAT ${c.vatMode === "excluded" ? "별도" : "포함"}${c.exceptionCount ? ` · 예외 ${c.exceptionCount}` : ""}${c.shipFee && c.shipFreeOver ? ` · ${money.format(c.shipFreeOver)}원 미만 배송비 ${money.format(c.shipFee)}원` : ""}</span></td>
     <td class="num">${c.feeRate ? `${Math.round(c.feeRate * 100) / 100}%` : ""}</td>
     <td class="num">${c.missing ? `<span class="danger-text">${c.missing}</span>` : ""}</td></tr>`).join("");
   return `${head}
@@ -16237,6 +16269,9 @@ function renderPricingChannelForm(c) {
     <div class="field two"><div><label>거래처(명세서 상대)</label><select name="partnerId"><option value="">없음</option>
       ${partners.map((x) => `<option value="${x.id}" ${c.partnerId === x.id ? "selected" : ""}>${h(x.name)}</option>`).join("")}</select></div>
       <div><label>NPB 채널 코드 <span class="muted" style="font-weight:400">(쉼표)</span></label><input name="npbChannelCodes" value="${h((c.npbChannelCodes || []).join(", "))}"></div></div>
+    <div class="field three"><div><label>배송비</label><input name="shipFee" inputmode="numeric" value="${h(c.shipFee ? money.format(c.shipFee) : "")}" placeholder="예: 4,000"></div>
+      <div><label>이 금액 미만이면 부과</label><input name="shipFreeOver" inputmode="numeric" value="${h(c.shipFreeOver ? money.format(c.shipFreeOver) : "")}" placeholder="예: 100,000"></div>
+      <div><label>기준 금액</label><select name="shipBasis">${opt({ total: "최종결제액(VAT 포함)", supply: "공급가액 합계" }, c.shipBasis || "total")}</select></div></div>
     <div class="field"><label>셀메이트 발주파일 — 박스 줄</label><select name="sellmateBoxMode">${opt({ units: "낱개 수량으로 (박스 × 입수, 원래 상품코드)", boxCode: "박스코드로 (박스 상품코드, 박스 수)" }, c.sellmateBoxMode || "units")}</select></div>
     ${c.id ? `<label class="check"><input type="checkbox" name="active" ${c.active !== false ? "checked" : ""}> 사용 중</label>` : ""}
     <div class="toolbar"><button class="primary" type="submit">${c.id ? "규칙 저장" : "추가"}</button></div>

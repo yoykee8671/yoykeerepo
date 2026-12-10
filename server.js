@@ -6491,6 +6491,7 @@ function sanitizePurchaseOrderLineItems(raw) {
         grossUnitPrice,
         totalPrice: Math.round(quantity * unitPrice),
         // 박스 줄(판매처 박스 단가): 수량 = 박스 수, perBox = 박스 입수. 셀메이트 파일에서 낱개로 풀 때 쓴다.
+        ...(item.isShipping === true || item.isShipping === "true" ? { isShipping: true } : {}),
         ...(number(item.perBox) > 1 ? { perBox: Math.round(number(item.perBox)), baseItemName: String(item.baseItemName || "").trim(),
           boxCode: String(item.boxCode || "").trim() } : {})
       };
@@ -15264,10 +15265,10 @@ async function routeApi(req, res, url) {
     const findChannel = (cid) => (db.salesChannels || []).find((c) => c.id === cid);
     const shapeChannel = (body, base = {}) => {
       const next = { ...base };
-      for (const key of ["name", "type", "pricingMode", "vatMode", "roundMethod", "partnerId", "memo", "sellmateBoxMode"]) {
+      for (const key of ["name", "type", "pricingMode", "vatMode", "roundMethod", "partnerId", "memo", "sellmateBoxMode", "shipBasis"]) {
         if (key in body) next[key] = String(body[key] ?? "").trim().slice(0, 200);
       }
-      for (const key of ["rate", "feeRate", "roundUnit"]) if (key in body) next[key] = number(String(body[key] ?? "").replace(/,/g, ""));
+      for (const key of ["rate", "feeRate", "roundUnit", "shipFee", "shipFreeOver"]) if (key in body) next[key] = number(String(body[key] ?? "").replace(/,/g, ""));
       if ("npbChannelCodes" in body) next.npbChannelCodes = (Array.isArray(body.npbChannelCodes) ? body.npbChannelCodes : String(body.npbChannelCodes || "").split(","))
         .map((x) => String(x).trim()).filter(Boolean);
       if ("active" in body) next.active = body.active !== false && body.active !== "false";
@@ -16736,8 +16737,24 @@ async function seedTailitPricing() {
   await erp.put("settings", { id: flagId, doneAt: stamp, exceptions: made });
 }
 
+// 테일릿 배송비 조건 1회 세팅(2026-12-10 사용자): 최종결제액 10만원 미만이면 4,000원.
+async function seedTailitShipping() {
+  const flagId = "shipSeedTailit20261210";
+  if (await erp.get("settings", flagId)) return;
+  const db = await readDb();
+  const ch = (db.salesChannels || []).find((c) => (c.npbChannelCodes || []).includes("picky_tailit"));
+  if (!ch) return;
+  if (!ch.shipFee && !ch.shipFreeOver) {
+    Object.assign(ch, { shipFee: 4000, shipFreeOver: 100000, shipBasis: "total", updatedAt: now() });
+    addAudit(db, { id: "system", name: "세팅", role: "owner" }, "update", "salesChannel", ch.id, "테일릿 배송비 조건 세팅(10만원 미만 4,000원)", null, null);
+    await writeDb(db);
+  }
+  await erp.put("settings", { id: flagId, doneAt: now() });
+}
+
 if (isMainModule) {
   await ensureDb();
+  try { await seedTailitShipping(); } catch (error) { console.error("[seed] 테일릿 배송비 세팅 실패:", error.message); }
   try { await seedTailitPricing(); } catch (error) { console.error("[seed] 테일릿 판매처 가격 세팅 실패:", error.message); }
   server.listen(PORT, HOST, () => {
     console.log(`WooofPay running at http://${HOST}:${PORT}`);
