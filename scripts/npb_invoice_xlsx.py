@@ -20,7 +20,7 @@ import json
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
-from xlsx_trim import save_trimmed
+from xlsx_trim import put_raw, save_trimmed
 
 THIN = Side(style="thin", color="D0D0D0")
 BOX = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
@@ -77,11 +77,11 @@ def write_rows(ws, rows, start=1):
             cell.fill = HEAD_FILL
         for r, row in enumerate(rows, start=start + 1):
             for c, key in enumerate(header, start=1):
-                ws.cell(row=r, column=c, value=row.get(key))
+                put_raw(ws, r, c, row.get(key))
         return
     for r, row in enumerate(rows, start=start):
         for c, value in enumerate(row or [], start=1):
-            ws.cell(row=r, column=c, value=value)
+            put_raw(ws, r, c, value)
 
 
 def band(ws, row, first, last, fill=None):

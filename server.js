@@ -5806,9 +5806,11 @@ function npbBuildPickySpec(db, settlement) {
     const rows = lines.map((line) => {
       const computed = npbComputeLine(line);
       const shipping = number(line.shippingAmount);
-      const discount = line.discountAmount != null
-        ? number(line.discountAmount)
-        : computed.listTotal + shipping - computed.saleTotal;
+      // 할인 = 정가 + 배송비 - 실제 판매액. 줄의 discountAmount 는 '추가 할인'만이라 B2B·스마트스토어처럼
+      // 판매 단가 자체가 정가보다 낮으면 그 차이가 빠져 최종결제가 정가로 나왔다(2026-12-13 픽키 10월).
+      // 정가를 모르고 판매액만 적은 줄(팝업 합계 입력)은 판매액을 그대로 싣는다(saleFixed).
+      const saleFixed = computed.listTotal <= 0 && computed.saleTotal !== 0;
+      const discount = saleFixed ? 0 : computed.listTotal + shipping - computed.saleTotal;
       totals.qty += number(line.qty);
       totals.list += computed.listTotal;
       totals.shipping += shipping;
@@ -5823,6 +5825,7 @@ function npbBuildPickySpec(db, settlement) {
         shipping,
         discount,
         saleTotal: computed.saleTotal,
+        ...(saleFixed ? { saleFixed: true } : {}),
         feeRate: number(line.feeRate),
         feeTotal: computed.feeTotal,
         settleTotal: computed.settleTotal,

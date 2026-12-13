@@ -23,7 +23,7 @@ from datetime import datetime
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from xlsx_trim import save_trimmed
+from xlsx_trim import put_raw, save_trimmed
 
 try:
     from openpyxl.drawing.image import Image as XLImage
@@ -675,7 +675,7 @@ def build_ledger(ws, spec):
         for i, v in enumerate(row_vals):
             if v is None:
                 continue
-            c = ws.cell(row=rr, column=1 + i, value=v)
+            c = put_raw(ws, rr, 1 + i, v)
             c.font = FONT
             fmt = _fmt_for(v) if not isinstance(v, str) else None
             if fmt:
@@ -709,7 +709,7 @@ def build_channel_db(ws, sheet):
         for i, v in enumerate(vals):
             if v is None:
                 continue
-            c = ws.cell(row=2 + n, column=1 + i, value=v)
+            c = put_raw(ws, 2 + n, 1 + i, v)
             c.font = FONT
             fmt = _fmt_for(v) if not isinstance(v, str) else None
             if fmt:

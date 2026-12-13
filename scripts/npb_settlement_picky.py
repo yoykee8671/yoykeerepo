@@ -23,7 +23,7 @@ import math
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-from xlsx_trim import save_trimmed
+from xlsx_trim import put_raw, save_trimmed
 
 # 양식은 맑은 고딕을 쓴다. 리눅스에는 그 글꼴이 없어 fontconfig 가 나눔으로
 # 바꿔 주는데, 받는 쪽(엑셀)에서는 원래 글꼴로 열린다.
@@ -157,8 +157,12 @@ def build_channel_detail(ws, spec):
             put(ws, row, 5, item.get("listTotal", 0), fmt=MONEY)
             put(ws, row, 6, item.get("shipping", 0), fmt=MONEY)
             put(ws, row, 7, item.get("discount", 0), fmt=MONEY)
-            # 최종결제 = 정가 + 배송비 - 할인. 할인을 고치면 여기가 따라온다.
-            put(ws, row, 8, f"=E{row}+F{row}-G{row}", fmt=MONEY)
+            if item.get("saleFixed"):
+                # 정가를 모르고 판매액만 적은 줄(팝업 합계 입력 등): 판매액을 그대로 싣는다.
+                put(ws, row, 8, item.get("saleTotal", 0), fmt=MONEY)
+            else:
+                # 최종결제 = 정가 + 배송비 - 할인. 할인을 고치면 여기가 따라온다.
+                put(ws, row, 8, f"=E{row}+F{row}-G{row}", fmt=MONEY)
             rate = item.get("feeRate")
             fee_cell(ws, row, 9, rate)
             if isinstance(rate, (int, float)) and rate:
@@ -237,8 +241,12 @@ def build_channel_totals(ws, spec, detail):
             put(ws, row, 4, from_detail("F", totals.get("shipping", 0)), fmt=MONEY)
         put(ws, row, 5, round_cell(from_detail("G", totals.get("discount", 0)), mode),
             fmt=MONEY)
-        # 최종결제 = 정가 - 할인 (+ 배송비 결제분).
-        sale_f = f"=C{row}-E{row}" if ship_note else f"=C{row}-E{row}+D{row}"
+        # 최종결제 = 판매데이터 시트의 최종결제 합계(실제 판매액). 정가-할인으로 다시 세면
+        # 판매액만 적은 줄(팝업 합계 입력 등)이 0이 된다(2026-12-13 픽키 10월).
+        if src.get("has"):
+            sale_f = f"={DETAIL_SHEET}!H{src['row']}"
+        else:
+            sale_f = f"=C{row}-E{row}" if ship_note else f"=C{row}-E{row}+D{row}"
         put(ws, row, 6, rounded(sale_f, mode), fmt=MONEY)
         fee_cell(ws, row, 7, channel.get("feeLabel"))
         # 공제율이 숫자인 채널만 수식으로 묶는다. '품목별상이'·'네이버기준'처럼
@@ -438,7 +446,7 @@ def build_source_sheet(ws, source):
         cell.fill = SUB_FILL
     for r, row in enumerate(rows, start=2):
         for c, key in enumerate(header, start=1):
-            cell = ws.cell(row=r, column=c, value=row.get(key))
+            cell = put_raw(ws, r, c, row.get(key))
             cell.font = F11
 
 
