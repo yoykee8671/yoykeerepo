@@ -53,6 +53,16 @@ def trim_sheet(ws):
             dim.max = max_col
 
 
+def put_raw(ws, row, column, value):
+    """올린 원본(판매처 파일 등)의 값을 그대로 적는다. '=' 로 시작하는 글자
+    (예: '=======이하여백=======')는 계산식이 아니라 글자로 둔다 — 계산식으로 저장하면
+    엑셀이 '읽을 수 없는 내용'이라며 복구를 묻는다(2026-12-13 픽키 10월 정산서)."""
+    cell = ws.cell(row=row, column=column, value=value)
+    if isinstance(value, str) and value.startswith("="):
+        cell.data_type = "s"
+    return cell
+
+
 def save_trimmed(wb, path):
     # XLSX_TRIM=off: 비교 시험용(자르기 전 파일).
     if os.environ.get("XLSX_TRIM") == "off":
