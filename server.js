@@ -14333,7 +14333,7 @@ async function routeApi(req, res, url) {
     // key → 실제로 계산서를 걸 대상(주문에 딸린 명세서는 주문).
     const resolve = (key) => {
       const [src, rid] = String(key || "").split(":");
-      if (src === "sales") { const o = orders.find((x) => x.id === rid); return o ? { kind: "sales", rec: o } : null; }
+      if (src === "sales") { const o = orders.find((x) => x.id === rid && !sales.isConsign(x)); return o ? { kind: "sales", rec: o } : null; }
       const d = docs.find((x) => x.id === rid);
       if (!d) return null;
       const o = orders.find((x) => x.statementId === d.id && !x.cancelledAt);
@@ -15442,7 +15442,7 @@ async function routeApi(req, res, url) {
     const findChannel = (cid) => (db.salesChannels || []).find((c) => c.id === cid);
     const shapeChannel = (body, base = {}) => {
       const next = { ...base };
-      for (const key of ["name", "type", "pricingMode", "vatMode", "roundMethod", "partnerId", "memo", "sellmateBoxMode", "shipBasis"]) {
+      for (const key of ["name", "type", "pricingMode", "vatMode", "roundMethod", "partnerId", "memo", "sellmateBoxMode", "shipBasis", "defaultDealType"]) {
         if (key in body) next[key] = String(body[key] ?? "").trim().slice(0, 200);
       }
       for (const key of ["rate", "feeRate", "roundUnit", "shipFee", "shipFreeOver"]) if (key in body) next[key] = number(String(body[key] ?? "").replace(/,/g, ""));
@@ -15630,10 +15630,26 @@ async function routeApi(req, res, url) {
       if ("lineItems" in body) o.lineItems = sanitizePurchaseOrderLineItems(body.lineItems);
       if ("rounding" in body) o.rounding = DOC_ROUNDINGS[body.rounding] ? String(body.rounding || "") : "";
       if (o.businessUnit && !BUSINESS_UNITS[o.businessUnit]) o.businessUnit = "";
+      if ("dealType" in body) o.dealType = body.dealType === "consign" ? "consign" : "sale";
       const totals = purchaseOrderTotals(o.lineItems || [], o.priceMode || "supply", o.rounding);
       Object.assign(o, totals);
+      // 위탁 출고는 판매가 아니라 금액을 잡지 않는다. 입고서에 적을 소비자가 합계만 따로 둔다.
+      if (o.dealType === "consign") {
+        o.consignTotal = (o.lineItems || []).reduce((t, l) => t + number(l.quantity) * number(l.consumerPrice), 0);
+        o.consignQty = (o.lineItems || []).reduce((t, l) => t + number(l.quantity), 0);
+        Object.assign(o, { subtotal: 0, vat: 0, total: 0 });
+      }
       return o;
     };
+    // 주문 품목의 상품코드: 바코드 → 판매처 가격 품목 코드(NPB 바코드·단가표) → 우리 품목코드.
+    const lineCodeOf = (() => {
+      const matById = new Map((db.materials || []).map((m) => [m.id, m]));
+      const itemsByName = new Map(pricingItems(db).filter((it) => it.code).map((it) => [normalizeItemKey("", it.name), it.code]));
+      return (l) => {
+        const m = matById.get(l.materialId);
+        return String(m?.barcode || "").trim() || itemsByName.get(normalizeItemKey("", l.baseItemName || l.itemName)) || String(l.itemCode || m?.code || "").trim();
+      };
+    })();
 
     if (pathname === "/api/sales" && method === "GET") {
       const list = (await erp.list("salesOrders")).map(decorate);
@@ -15645,6 +15661,7 @@ async function routeApi(req, res, url) {
         invoiceAssignees,
         invoiceAssigneeId: (await erp.get("settings", "salesInvoice"))?.assigneeId || "",
         stages: sales.SALES_STAGES,
+        dealTypes: sales.DEAL_TYPES,
         stageLabels: sales.SALES_STAGE_LABELS,
         invoiceTypes: sales.INVOICE_TYPES,
         invoiceStatuses: sales.INVOICE_STATUSES,
@@ -15660,13 +15677,7 @@ async function routeApi(req, res, url) {
       const all = await erp.list("salesOrders");
       const picked = ids.map((x) => all.find((o) => o.id === x)).filter(Boolean);
       if (!picked.length) { sendJson(res, 400, { error: "주문을 고르세요." }); return; }
-      // 상품코드: 바코드 → 판매처 가격 품목(NPB 바코드·단가표 코드) → 우리 품목코드.
-      const matById = new Map((db.materials || []).map((m) => [m.id, m]));
-      const itemsByName = new Map(pricingItems(db).filter((it) => it.code).map((it) => [normalizeItemKey("", it.name), it.code]));
-      const codeOf = (l) => {
-        const m = matById.get(l.materialId);
-        return String(m?.barcode || "").trim() || itemsByName.get(normalizeItemKey("", l.itemName)) || String(l.itemCode || m?.code || "").trim();
-      };
+      const codeOf = lineCodeOf;
       const supplierOf = (o) => db.partners.find((p) => p.id === o.partnerId)?.name || o.partnerName || "";
       const boxModeOf = (o) => pricing.normalizeChannel((db.salesChannels || []).find((c) => c.id === o.salesChannelId) || {}).sellmateBoxMode;
       const { rows, skipped } = sellmateOrder.buildSellmateOrderRows(picked, { supplierOf, codeOf, boxModeOf });
@@ -15709,16 +15720,65 @@ async function routeApi(req, res, url) {
     };
     const wantsDrop = (v) => v === true || v === "1" || v === "true";
 
-    const stepMatch = pathname.match(/^\/api\/sales\/([^/]+)\/(statement|send|invoice|issue|receive|hold|cancel|reopen)$/);
+    // 위탁 출고 입고서(수량 확인용, 할인가 없음). 엑셀 또는 PDF.
+    const noteMatch = pathname.match(/^\/api\/sales\/([^/]+)\/consign-note\.(xlsx|pdf)$/);
+    if (noteMatch && method === "GET") {
+      const o = await erp.get("salesOrders", noteMatch[1]);
+      if (!o) { sendJson(res, 404, { error: "주문을 찾을 수 없습니다." }); return; }
+      const partner = db.partners.find((p) => p.id === o.partnerId) || {};
+      const issuer = db.partners.find((p) => p.id === o.issuerPartnerId && p.category === "issuer") || db.partners.find((p) => p.category === "issuer") || {};
+      const spec = {
+        title: "위탁 입고서", docNo: o.code, date: o.shippedAt || o.orderDate || kstToday(),
+        issuer: { name: issuer.businessName || issuer.name || "", businessNumber: issuer.businessNumber || "", phone: issuer.phone || issuer.contactPhone || "", address: issuer.address || "" },
+        receiver: { name: partner.businessName || partner.name || o.partnerName || "", businessNumber: partner.businessNumber || "" },
+        delivery: o.deliveryPlace || {},
+        showPrices: url.searchParams.get("prices") !== "0",
+        lines: (o.lineItems || []).filter((l) => !l.isShipping && number(l.quantity) > 0).map((l) => ({
+          name: l.itemName, code: lineCodeOf(l), qty: number(l.quantity), consumerPrice: number(l.consumerPrice) })),
+        memo: o.memo || "",
+        note: "위탁 재고 입고분입니다. 판매 대금은 월 판매 정산서 기준으로 정산합니다."
+      };
+      const workDir = path.join(os.tmpdir(), `wooofpay-consign-${crypto.randomBytes(8).toString("hex")}`);
+      await mkdir(workDir, { recursive: true });
+      try {
+        const inputPath = path.join(workDir, "spec.json");
+        const xlsxPath = path.join(workDir, "note.xlsx");
+        await writeFile(inputPath, JSON.stringify(spec), "utf8");
+        await execFileAsync("python3", [path.join(__dirname, "scripts", "consign_note_xlsx.py"), "--input", inputPath, "--output", xlsxPath], { cwd: __dirname, maxBuffer: 20 * 1024 * 1024 });
+        const name = `위탁입고서_${partner.name || o.partnerName || ""}_${o.code}`;
+        if (noteMatch[2] === "xlsx") {
+          sendBuffer(res, 200, await readFile(xlsxPath), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", { "content-disposition": contentDisposition(`${name}.xlsx`) });
+        } else {
+          const pdfPath = await runSerialized(() => convertToPdf(xlsxPath, workDir));
+          sendBuffer(res, 200, await readFile(pdfPath), "application/pdf", { "content-disposition": contentDisposition(`${name}.pdf`) });
+        }
+      } finally {
+        await rm(workDir, { recursive: true, force: true }).catch(() => {});
+      }
+      return;
+    }
+
+    const stepMatch = pathname.match(/^\/api\/sales\/([^/]+)\/(statement|send|invoice|issue|receive|hold|cancel|reopen|ship|unship)$/);
     if (stepMatch && method === "POST") {
       const [, orderId, step] = stepMatch;
-      const need = { statement: "edit", send: "edit", invoice: "edit", issue: "invoice", receive: "receive", hold: "edit", cancel: "edit", reopen: "edit" }[step];
+      const need = { statement: "edit", send: "edit", invoice: "edit", issue: "invoice", receive: "receive", hold: "edit", cancel: "edit", reopen: "edit", ship: "edit", unship: "edit" }[step];
       if (!requirePermission(actor, res, "sales", need)) return;
       const body = await readBody(req);
       const o = await erp.get("salesOrders", orderId);
       if (!o) { sendJson(res, 404, { error: "주문을 찾을 수 없습니다." }); return; }
+      if (sales.isConsign(o) && ["statement", "send", "invoice", "issue", "receive"].includes(step)) {
+        sendJson(res, 400, { error: "위탁 출고 주문은 명세서·계산서·입금 단계가 없습니다. 입고서와 셀메이트 파일을 쓰고 [출고 완료]로 끝내세요." });
+        return;
+      }
+      if (["ship", "unship"].includes(step) && !sales.isConsign(o)) { sendJson(res, 400, { error: "위탁 출고 주문에만 쓰는 단계입니다." }); return; }
 
-      if (step === "statement") {
+      if (step === "ship") {
+        o.shippedAt = dateOnly(body.date) || kstToday();
+        log(o, "위탁 출고 완료", o.shippedAt);
+      } else if (step === "unship") {
+        delete o.shippedAt;
+        log(o, "위탁 출고 완료 취소");
+      } else if (step === "statement") {
         if (o.statementId && db.purchaseOrders.some((p) => p.id === o.statementId)) {
           sendJson(res, 400, { error: "이미 명세서가 있습니다. 명세서 발행 화면에서 고치세요." });
           return;
@@ -16958,8 +17018,26 @@ async function seedTailitShipping() {
   await erp.put("settings", { id: flagId, doneAt: now() });
 }
 
+// 위탁 출고 기본 판매처 1회 세팅(2026-12-13 사용자): 스파크펫·몽슈슈·몰리스. 테일릿은 매입·위탁이 섞여 주문마다 고른다.
+async function seedConsignChannels() {
+  const flagId = "consignSeed20261213";
+  if (await erp.get("settings", flagId)) return;
+  const db = await readDb();
+  const codes = ["picky_sparkpet", "spark", "picky_mongshu", "mongshu", "emart"];
+  let n = 0;
+  for (const c of db.salesChannels || []) {
+    if (c.defaultDealType || !(c.npbChannelCodes || []).some((x) => codes.includes(x))) continue;
+    c.defaultDealType = "consign";
+    c.updatedAt = now();
+    n += 1;
+  }
+  if (n) { addAudit(db, { id: "system", name: "세팅", role: "owner" }, "update", "salesChannel", "", `위탁 출고 기본 판매처 ${n}곳 세팅`, null, null); await writeDb(db); }
+  await erp.put("settings", { id: flagId, doneAt: now(), count: n });
+}
+
 if (isMainModule) {
   await ensureDb();
+  try { await seedConsignChannels(); } catch (error) { console.error("[seed] 위탁 판매처 세팅 실패:", error.message); }
   try { await seedTailitShipping(); } catch (error) { console.error("[seed] 테일릿 배송비 세팅 실패:", error.message); }
   try { await seedTailitPricing(); } catch (error) { console.error("[seed] 테일릿 판매처 가격 세팅 실패:", error.message); }
   server.listen(PORT, HOST, () => {
