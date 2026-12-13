@@ -16100,6 +16100,7 @@ function salesViewNav(ss) {
 // 판매처 배송비 조건: 품목 합계가 기준 미만이면 '배송비' 줄을 붙이고, 넘으면 뗀다(서버 shippingFor 와 같은 규칙).
 // 배송비 줄을 사람이 고치면(금액·수량) 그 뒤로는 자동으로 건드리지 않는다 — 건별 수기 조정.
 function salesApplyShipping(d) {
+  if (d.dealType === "consign") return { ...d, lines: d.lines.filter((l) => !l.isShipping) };
   const ch = (salesState().pricing?.channels || []).find((c) => c.id === d.salesChannelId);
   const gross = salesOrderGross(d);
   const idx = d.lines.findIndex((l) => l.isShipping);
@@ -16125,6 +16126,7 @@ function salesApplyShipping(d) {
 // 판매처 박스 단가가 있는 품목을 박스 입수 이상 주문하면 '박스 n개 × 박스 가격' 줄과
 // 남는 낱개 줄로 나눈다(예: 130개 → 박스 1 + 낱개 30). 박스 가격은 입수로 나누어떨어지지 않을 수 있다.
 function salesSplitBoxes(d, gross) {
+  if (d.dealType === "consign") return d;
   const out = [];
   for (const l of d.lines) {
     const q = Number(l.quantity || 0);
@@ -16153,10 +16155,12 @@ function renderSales() {
   const recTotal = rec.reduce((s, r) => s + r.remaining, 0);
   const recOver = rec.filter((r) => r.overdue).reduce((s, r) => s + r.remaining, 0);
   const invoiceWait = ss.list.filter((o) => o.invoice?.status === "requested" && !["cancelled", "on_hold"].includes(o.stage)).length;
-  const filters = [["open", "진행 중"], ...(meta.stages || []), ["invoiceWait", `계산서 대기${invoiceWait ? ` ${invoiceWait}` : ""}`], ["on_hold", "보류"], ["cancelled", "취소"], ["all", "전체"]];
+  const consignWait = ss.list.filter((o) => o.stage === "consign_wait").length;
+  const filters = [["open", "진행 중"], ...(meta.stages || []), ["invoiceWait", `계산서 대기${invoiceWait ? ` ${invoiceWait}` : ""}`], ["consign", `위탁 출고${consignWait ? ` 대기 ${consignWait}` : ""}`], ["on_hold", "보류"], ["cancelled", "취소"], ["all", "전체"]];
   const rows = ss.list
     .filter((o) => ss.filter === "all" || (ss.filter === "invoiceWait" ? o.invoice?.status === "requested" && !["cancelled", "on_hold"].includes(o.stage)
-      : ss.filter === "open" ? !["paid", "cancelled"].includes(o.stage) : o.stage === ss.filter))
+      : ss.filter === "consign" ? o.dealType === "consign"
+      : ss.filter === "open" ? !["paid", "cancelled", "consign_done"].includes(o.stage) : o.stage === ss.filter))
     .sort((a, b) => String(b.orderDate || "").localeCompare(String(a.orderDate || "")) || String(b.createdAt).localeCompare(String(a.createdAt)));
   return `
     ${head}
@@ -16167,7 +16171,7 @@ function renderSales() {
     <section class="layout">
       <div class="panel">
         <div class="panel-head">
-          <div class="npb-subnav" style="margin:0">${filters.filter(([k]) => ["open", "invoiceWait", "on_hold", "cancelled", "all"].includes(k)).map(([k, l]) => `<button class="npb-subtab ${ss.filter === k ? "active" : ""}" data-sales-filter="${k}">${l}</button>`).join("")}</div>
+          <div class="npb-subnav" style="margin:0">${filters.filter(([k]) => ["open", "invoiceWait", "consign", "on_hold", "cancelled", "all"].includes(k)).map(([k, l]) => `<button class="npb-subtab ${ss.filter === k ? "active" : ""}" data-sales-filter="${k}">${l}</button>`).join("")}</div>
           ${can("sales", "create") ? `<button class="primary" data-sales-new>새 주문</button>` : ""}
         </div>
         <div class="table-wrap"><table class="compact sales-table" data-unit="원">
@@ -16176,7 +16180,7 @@ function renderSales() {
             <td><input type="checkbox" data-sales-pick="${o.id}" ${(ss.picked || []).includes(o.id) ? "checked" : ""} aria-label="고르기"></td>
             <td><span class="code-tag">${h(o.code)}</span></td><td>${h(String(o.orderDate || "").slice(5))}</td>
             <td>${h(o.partnerName)}</td><td class="wrap">${h(o.title)}${o.statementNo ? `<br><span class="muted" style="font-size:11px">${h(o.statementNo)}</span>` : ""}</td>
-            <td class="num">${money.format(o.total || 0)}${o.paid && o.remaining ? `<br><span class="muted" style="font-size:11px">남음 ${money.format(o.remaining)}</span>` : ""}</td>
+            <td class="num">${o.dealType === "consign" ? `<span class="badge">위탁</span> ${money.format(o.consignQty || 0)}개` : `${money.format(o.total || 0)}${o.paid && o.remaining ? `<br><span class="muted" style="font-size:11px">남음 ${money.format(o.remaining)}</span>` : ""}`}</td>
             <td><span class="badge ${o.stage === "paid" ? "muted" : o.stage === "on_hold" ? "warn" : ""}">${h(labels[o.stage] || o.stage)}</span></td>
             <td>${o.next ? `<span class="muted">${h(SALES_NEXT_LABEL[o.next] || "")}</span>` : ""}</td></tr>`).join("") || `<tr><td colspan="8" class="empty">해당하는 주문이 없습니다.</td></tr>`}</tbody>
         </table></div>
@@ -16210,9 +16214,12 @@ function renderSalesForm() {
           <div><label>판매처 <span class="muted" style="font-weight:400">(가격 자동)</span></label><select name="salesChannelId" data-sales-channel><option value="">없음</option>
           ${channels.map((c) => `<option value="${c.id}" ${d.salesChannelId === c.id ? "selected" : ""}>${h(c.code ? `${c.code} · ` : "")}${h(c.name)}</option>`).join("")}</select></div>
         </div>
+        <div class="field"><label>거래 방식</label><select name="dealType" data-sales-deal>
+          <option value="sale" ${d.dealType !== "consign" ? "selected" : ""}>건별 판매 — 명세서 → 계산서 → 입금</option>
+          <option value="consign" ${d.dealType === "consign" ? "selected" : ""}>위탁 출고 — 재고만 보냄(입고서·셀메이트), 금액 안 잡음</option></select></div>
         <div class="field two">
           <div><label>주문일</label><input type="date" name="orderDate" value="${h(d.orderDate || "")}"></div>
-          <div><label>입금기한</label><input type="date" name="dueDate" value="${h(d.dueDate || "")}"></div>
+          ${d.dealType === "consign" ? "<div></div>" : `<div><label>입금기한</label><input type="date" name="dueDate" value="${h(d.dueDate || "")}"></div>`}
         </div>
         <div class="field two">
           <div><label>주문 경로</label><input name="channel" value="${h(d.channel || "")}" placeholder="전화 / 카톡 / 메일 / 발주서"></div>
@@ -16224,9 +16231,9 @@ function renderSalesForm() {
           <div><label>배송메세지 <span class="muted" style="font-weight:400">(셀메이트 파일용)</span></label><input name="deliveryMessage" value="${h(d.deliveryMessage || "")}"></div>
         </div>
         <div class="field">
-          <label>품목 <span class="muted" style="font-weight:400">(${gross ? "단가는 부가세 포함" : "단가는 부가세 별도"} · 예전 명세서 품목을 고르면 단가가 채워집니다)</span></label>
+          <label>품목 <span class="muted" style="font-weight:400">(${d.dealType === "consign" ? "위탁 출고: 금액은 잡지 않아요. 단가 칸은 입고서에 적을 소비자가(정가)예요" : `${gross ? "단가는 부가세 포함" : "단가는 부가세 별도"} · 예전 명세서 품목을 고르면 단가가 채워집니다`})</span></label>
           <datalist id="sales-items">${[...hints.keys()].map((n) => `<option value="${h(n)}">`).join("")}</datalist>
-          <table class="sales-lines"><thead><tr><th>품목명</th><th>수량</th><th>단가</th><th>금액</th></tr></thead><tbody>
+          <table class="sales-lines"><thead><tr><th>품목명</th><th>수량</th><th>${d.dealType === "consign" ? "소비자가" : "단가"}</th><th>${d.dealType === "consign" ? "정가 합계" : "금액"}</th></tr></thead><tbody>
             ${d.lines.map((l, i) => `<tr>
               <td><input data-sl-name="${i}" list="sales-items" value="${h(l.itemName || "")}" title="${h(l.itemName || "")}">${l.priceNote ? `<span class="muted sales-line-note">${h(l.priceNote)}</span>` : ""}</td>
               <td><input data-sl-qty="${i}" inputmode="numeric" value="${h(l.quantity || "")}" aria-label="수량"></td>
@@ -16238,6 +16245,32 @@ function renderSalesForm() {
         <div class="field"><label>메모</label><input name="memo" value="${h(d.memo || "")}"></div>
         <div class="toolbar"><button class="primary" type="submit">주문 등록</button></div>
       </form>
+    </div>`;
+}
+
+// 위탁 출고 주문: 입고서 → 셀메이트 → 출고 완료. 금액·명세서·계산서·입금 단계 없음.
+function renderConsignDetail(o, today) {
+  const ok = o.stage === "consign_done";
+  const box = (doneFlag, label, body) => `<div class="sales-stage ${doneFlag ? "done" : ""}"><div class="sales-stage-title">${doneFlag ? "✓" : "○"} ${label}</div><div>${body}</div></div>`;
+  const active = !["cancelled", "on_hold"].includes(o.stage);
+  return `
+    <div class="panel-head"><h2>${h(o.code)} · ${h(o.partnerName)} <span class="badge">위탁 출고</span></h2><button data-sales-close>닫기</button></div>
+    <div class="panel-body">
+      <p><strong>${money.format(o.consignQty || 0)}개</strong> <span class="muted">(소비자가 기준 ${money.format(o.consignTotal || 0)}원 — 판매가 아니라 받을 돈에 잡히지 않아요)</span><br>
+        <span class="muted">${h(o.title)} · 주문일 ${h(o.orderDate || "")}${o.deliveryPlace?.name ? ` · 입고처 ${h(o.deliveryPlace.name)}` : ""}</span></p>
+      <div class="table-wrap"><table class="compact"><thead><tr><th>품목</th><th class="num">수량</th><th class="num">소비자가</th></tr></thead><tbody>
+        ${(o.lineItems || []).map((l) => `<tr><td class="wrap">${h(l.itemName)}</td><td class="num">${money.format(l.quantity)}</td><td class="num">${l.consumerPrice ? money.format(l.consumerPrice) : "-"}</td></tr>`).join("")}</tbody></table></div>
+      ${box(true, "위탁 입고서 (수량 확인용 · 할인가 없음)", `<a href="/api/sales/${h(o.id)}/consign-note.xlsx">엑셀</a> · <a href="/api/sales/${h(o.id)}/consign-note.pdf" target="_blank">PDF</a> · <a href="/api/sales/${h(o.id)}/consign-note.pdf?prices=0" target="_blank">PDF(소비자가 빼고)</a>`)}
+      ${box(true, "셀메이트 발주파일", `<button data-sales-sellmate-one="${h(o.id)}">파일 받기</button> <span class="muted">주문번호 ${h(o.code)}${o.deliveryPlace?.address ? "" : ` · <span class="danger-text">받는 분 주소 없음</span>`}</span>`)}
+      ${box(ok, "출고 완료", ok ? `${h(o.shippedAt)} 출고${can("sales", "edit") ? ` <button class="small" data-sales-step="unship">되돌리기</button>` : ""}`
+        : active && can("sales", "edit") ? `<input type="date" data-sales-ship-date value="${today}"> <button class="primary" data-sales-step="ship">출고 완료</button>` : "")}
+      <div class="toolbar" style="margin-top:12px">
+        ${can("sales", "edit") && active && !ok ? `<button data-sales-step="hold">보류</button>` : ""}
+        ${can("sales", "edit") && !active ? `<button data-sales-step="reopen">다시 진행</button>` : ""}
+        ${can("sales", "edit") && o.stage !== "cancelled" ? `<button class="danger" data-sales-step="cancel">취소</button>` : ""}
+        ${can("sales", "edit") ? `<button class="danger" data-sales-delete="${h(o.id)}">삭제</button>` : ""}
+      </div>
+      ${(o.history || []).length ? `<details><summary class="muted">기록 ${o.history.length}건</summary>${o.history.map((x) => `<div class="muted" style="font-size:12px">${h(String(x.at).slice(0, 16).replace("T", " "))} · ${h(x.by)} · ${h(x.action)} ${x.note ? `· ${h(x.note)}` : ""}</div>`).join("")}</details>` : ""}
     </div>`;
 }
 
@@ -16253,6 +16286,7 @@ function renderSalesDetail() {
   const step = (k, label, body) => `<div class="sales-stage ${done(k) ? "done" : ""}"><div class="sales-stage-title">${done(k) ? "✓" : "○"} ${label}</div><div>${body}</div></div>`;
   const partner = (state.partners || []).find((p) => p.id === o.partnerId);
   const today = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 10);
+  if (o.dealType === "consign") return renderConsignDetail(o, today);
   return `
     <div class="panel-head"><h2>${h(o.code)} · ${h(o.partnerName)}</h2><button data-sales-close>닫기</button></div>
     <div class="panel-body">
@@ -16357,7 +16391,7 @@ function bindSales() {
     // 거래처에 연결된 판매처가 있으면 같이 고른다(판매처 가격 › 판매처 설정의 '거래처').
     const linked = (ss.pricing?.channels || []).filter((c) => c.active !== false && c.partnerId && c.partnerId === d.partnerId);
     const changed = !d.salesChannelId && linked.length === 1;
-    if (changed) d.salesChannelId = linked[0].id;
+    if (changed) { d.salesChannelId = linked[0].id; d.dealType = linked[0].defaultDealType || "sale"; }
     ss.draft = d;
     renderApp();
     if (changed) repriceAll();
@@ -16366,6 +16400,15 @@ function bindSales() {
     const d = readDraft();
     const ch = (ss.pricing?.channels || []).find((c) => c.id === d.salesChannelId);
     if (ch?.partnerId && !d.partnerId) d.partnerId = ch.partnerId;
+    if (ch) d.dealType = ch.defaultDealType || "sale";
+    ss.draft = d;
+    renderApp();
+    repriceAll();
+  });
+  app.querySelector("[data-sales-deal]")?.addEventListener("change", () => {
+    const d = readDraft();
+    // 거래 방식이 바뀌면 단가 칸의 뜻(판매 단가 ↔ 소비자가)이 달라져 판매처 가격으로 다시 채운다.
+    d.lines = d.lines.filter((l) => !l.isShipping).map((l) => (l.perBox ? { itemName: l.baseItemName, quantity: Number(l.quantity || 0) * Number(l.perBox || 1) } : { ...l, price: "" }));
     ss.draft = d;
     renderApp();
     repriceAll();
@@ -16393,6 +16436,12 @@ function bindSales() {
     try { el.setSelectionRange(...pos); } catch { /* number inputs */ }
   };
   const applyLookup = (line, r, gross, { override }) => {
+    if (readDraft()?.dealType === "consign") {
+      // 위탁 출고: 단가 칸은 소비자가(정가). 박스·배송비 규칙은 쓰지 않는다.
+      if (r?.item?.listPrice && (override || !line.price)) { line.price = r.item.listPrice; line.priceNote = "소비자가(정가)"; }
+      line.box = null;
+      return;
+    }
     if (r?.found && (override || !line.price)) {
       line.price = gross ? r.gross : r.supply;
       line.priceNote = `판매처 가격 · ${r.note}`;
@@ -16426,7 +16475,11 @@ function bindSales() {
     Object.assign(line, { box: null, perBox: 0, baseItemName: "", boxCode: "", materialId: "", lookedUpFor: name });
     applyLookup(line, r, gross, { override: false });
     const hint = salesItemHints(d.partnerId).get(name);
-    if (hint && !line.price && hint.unitPrice != null) {
+    if (d.dealType === "consign") {
+      // 위탁: 소비자가를 판매처 가격에서 못 찾으면 품목의 소비자가로.
+      const mat = (state.materials || []).find((m) => m.itemName === name);
+      if (!line.price && mat?.consumerPrice) { line.price = mat.consumerPrice; line.priceNote = "소비자가(품목)"; }
+    } else if (hint && !line.price && hint.unitPrice != null) {
       line.price = gross ? (hint.grossUnitPrice || hint.unitPrice) : hint.unitPrice;
       line.priceNote = "지난 명세서·품목 단가";
     }
@@ -16451,7 +16504,10 @@ function bindSales() {
     const gross = salesOrderGross(d);
     const dpBase = (state.deliveryPlaces || []).find((p) => p.name === d.deliveryPlaceName) || (d.deliveryPlaceName ? { name: d.deliveryPlaceName } : null);
     const dp = dpBase && d.zipcode ? { ...dpBase, zipcode: d.zipcode } : dpBase;
-    const lineItems = d.lines.filter((l) => l.itemName && l.quantity).map((l) => ({
+    const consign = d.dealType === "consign";
+    const lineItems = d.lines.filter((l) => l.itemName && l.quantity && !(consign && l.isShipping)).map((l) => consign ? ({
+      itemName: l.itemName, quantity: l.quantity, materialId: l.materialId || "", consumerPrice: Number(l.price || 0), unitPrice: 0, grossUnitPrice: 0
+    }) : ({
       itemName: l.itemName, quantity: l.quantity, materialId: l.materialId || "",
       ...(l.perBox ? { perBox: l.perBox, baseItemName: l.baseItemName, boxCode: l.boxCode || "", unit: "박스" } : {}),
       ...(l.isShipping ? { isShipping: true } : {}),
@@ -16459,7 +16515,7 @@ function bindSales() {
       grossUnitPrice: gross ? Number(l.price || 0) : Math.round(Number(l.price || 0) * 1.1)
     }));
     try {
-      const res = await api("/api/sales", { method: "POST", body: { partnerId: d.partnerId, salesChannelId: d.salesChannelId || "", priceMode: gross ? "gross" : "supply", orderDate: d.orderDate, dueDate: d.dueDate, channel: d.channel, memo: d.memo, deliveryMessage: d.deliveryMessage || "", deliveryPlace: dp, lineItems } });
+      const res = await api("/api/sales", { method: "POST", body: { partnerId: d.partnerId, salesChannelId: d.salesChannelId || "", dealType: d.dealType || "sale", priceMode: gross ? "gross" : "supply", orderDate: d.orderDate, dueDate: d.dueDate, channel: d.channel, memo: d.memo, deliveryMessage: d.deliveryMessage || "", deliveryPlace: dp, lineItems } });
       ss.draft = null;
       ss.selectedId = res.order.id;
       showToast(`${res.order.code} 주문을 등록했습니다. 이어서 명세서를 만드세요.`);
@@ -16473,6 +16529,7 @@ function bindSales() {
     const q = (sel) => app.querySelector(sel)?.value;
     const body = {};
     if (step === "send") body.method = q("[data-sales-send-method]");
+    if (step === "ship") body.date = q("[data-sales-ship-date]");
     if (step === "invoice") Object.assign(body, { type: q("[data-sales-inv-type]"), dueDate: q("[data-sales-inv-due]"), email: q("[data-sales-inv-email]"), content: q("[data-sales-inv-content]"),
       assigneeId: q("[data-sales-inv-assignee]") || "", ...readTeamSend(app.querySelector("[data-sales-inv-team]")) });
     if (step === "receive") Object.assign(body, { amount: q("[data-sales-rcv-amount]"), date: q("[data-sales-rcv-date]") });
@@ -16559,7 +16616,7 @@ function renderPricing() {
   const modes = p.modes || {};
   const types = p.types || {};
   const rows = (p.channels || []).map((c) => `<tr class="${ss.pricingSel === c.id ? "selected" : ""}" data-pricing-open="${c.id}">
-    <td><span class="code-tag">${h(c.code || "")}</span></td><td>${h(c.name)}${c.active === false ? ' <span class="badge muted">중지</span>' : ""}</td>
+    <td><span class="code-tag">${h(c.code || "")}</span></td><td>${h(c.name)}${c.active === false ? ' <span class="badge muted">중지</span>' : ""}${c.defaultDealType === "consign" ? ' <span class="badge">위탁</span>' : ""}</td>
     <td>${c.pricingMode ? `${h(modes[c.pricingMode])}${c.rate ? ` ${c.rate}%` : ""}` : '<span class="badge warn">미지정</span>'}<br><span class="muted" style="font-size:11px">${h(types[c.type] || "")} · VAT ${c.vatMode === "excluded" ? "별도" : "포함"}${c.exceptionCount ? ` · 예외 ${c.exceptionCount}` : ""}${c.shipFee && c.shipFreeOver ? ` · ${money.format(c.shipFreeOver)}원 미만 배송비 ${money.format(c.shipFee)}원` : ""}</span></td>
     <td class="num">${c.feeRate ? `${Math.round(c.feeRate * 100) / 100}%` : ""}</td>
     <td class="num">${c.missing ? `<span class="danger-text">${c.missing}</span>` : ""}</td></tr>`).join("");
@@ -16597,6 +16654,7 @@ function renderPricingChannelForm(c) {
     <div class="field three"><div><label>배송비</label><input name="shipFee" inputmode="numeric" value="${h(c.shipFee ? money.format(c.shipFee) : "")}" placeholder="예: 4,000"></div>
       <div><label>이 금액 미만이면 부과</label><input name="shipFreeOver" inputmode="numeric" value="${h(c.shipFreeOver ? money.format(c.shipFreeOver) : "")}" placeholder="예: 100,000"></div>
       <div><label>기준 금액</label><select name="shipBasis">${opt({ total: "최종결제액(VAT 포함)", supply: "공급가액 합계" }, c.shipBasis || "total")}</select></div></div>
+    <div class="field"><label>기본 거래 방식 <span class="muted" style="font-weight:400">(주문마다 바꿀 수 있음)</span></label><select name="defaultDealType">${opt({ sale: "건별 판매 (명세서 → 계산서 → 입금)", consign: "위탁 출고 (입고서 + 셀메이트, 금액 안 잡음)" }, c.defaultDealType || "sale")}</select></div>
     <div class="field"><label>셀메이트 발주파일 — 박스 줄</label><select name="sellmateBoxMode">${opt({ units: "낱개 수량으로 (박스 × 입수, 원래 상품코드)", boxCode: "박스코드로 (박스 상품코드, 박스 수)" }, c.sellmateBoxMode || "units")}</select></div>
     ${c.id ? `<label class="check"><input type="checkbox" name="active" ${c.active !== false ? "checked" : ""}> 사용 중</label>` : ""}
     <div class="toolbar"><button class="primary" type="submit">${c.id ? "규칙 저장" : "추가"}</button></div>
