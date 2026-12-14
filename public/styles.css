@@ -3268,3 +3268,9 @@ summary, .code-tag, .form-unfold, .form-fold, .npb-subtab, .th-sort, .file-butto
 .list-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .doc-bulk { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; }
 .doc-bulk button { white-space: nowrap; }
+
+/* 판매 화면의 위탁 출고 줄: 판매 단계 줄 아래, 색을 달리해 판매가 아님을 보인다. */
+.consign-flow { margin-top: -4px; }
+.consign-flow .sales-step { background: #f8fafc; }
+.consign-flow .consign-label { cursor: default; border-style: dashed; }
+.consign-flow .sales-step em { font-style: normal; font-size: 11px; }

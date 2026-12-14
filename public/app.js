@@ -16141,6 +16141,23 @@ function salesSplitBoxes(d, gross) {
   return { ...d, lines: out };
 }
 
+// 위탁 출고 한 줄(2026-12-14 사용자): 판매 단계와 따로, 나간 위탁 재고가 보이게.
+function salesConsignStrip(ss) {
+  const list = (ss.list || []).filter((o) => o.dealType === "consign" && o.stage !== "cancelled");
+  if (!list.length) return "";
+  const month = new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 7);
+  const wait = list.filter((o) => o.stage === "consign_wait");
+  const done = list.filter((o) => o.stage === "consign_done");
+  const thisMonth = done.filter((o) => String(o.shippedAt || "").startsWith(month));
+  const qty = (rows) => rows.reduce((t, o) => t + Number(o.consignQty || 0), 0);
+  return `<section class="sales-flow consign-flow">
+    <div class="sales-step consign-label"><span>위탁 출고</span><strong>재고 이동</strong></div>
+    <button class="sales-step ${ss.filter === "consign" ? "active" : ""}" data-sales-filter="consign"><span>1. 출고 대기</span><strong>${wait.length}</strong>${wait.length ? `<em class="muted">${money.format(qty(wait))}개</em>` : ""}</button>
+    <span class="sales-arrow">›</span>
+    <button class="sales-step" data-sales-filter="consign"><span>2. 출고 완료</span><strong>${done.length}</strong><em class="muted">이번 달 ${thisMonth.length}건 · ${money.format(qty(thisMonth))}개</em></button>
+  </section>`;
+}
+
 function renderSales() {
   const ss = salesState();
   if (ss.view === "pricing") return renderPricing();
@@ -16168,6 +16185,7 @@ function renderSales() {
       ${(meta.stages || []).map(([k, l], i) => `<button class="sales-step ${ss.filter === k ? "active" : ""}" data-sales-filter="${k}"><span>${i + 1}. ${l}</span><strong>${counts[k] || 0}</strong></button>`).join('<span class="sales-arrow">›</span>')}
       <div class="sales-step sales-rec"><span>받을 돈</span><strong>${money.format(recTotal)}원</strong>${recOver ? `<em class="danger-text">기한지남 ${money.format(recOver)}원</em>` : ""}</div>
     </section>
+    ${salesConsignStrip(ss)}
     <section class="layout">
       <div class="panel">
         <div class="panel-head">
