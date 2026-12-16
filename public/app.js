@@ -17444,7 +17444,8 @@ function renderProdCost() {
     <td class="num"><strong>${money.format(p.balance)}</strong></td>
     <td class="num">${p.over60 ? `<span class="danger-text">${money.format(p.over60)}</span>` : ""}</td>
     <td>${h(p.oldestDate || "")}${p.oldestAge ? ` <span class="muted" style="font-size:11px">${p.oldestAge}일</span>` : ""}</td>
-    <td>${h(p.lastPayment || "")}</td></tr>`).join("");
+    <td>${h(p.lastPayment || "")}</td>
+    <td>${p.pending ? `<span class="badge warn" title="명세서·발주서 메뉴의 발주서·청구서나 지급요청 중 원장에 아직 없는 건">원장에 없음 ${p.pending}</span>` : ""}</td></tr>`).join("");
   return `
     <section class="sales-flow">
       <div class="sales-step"><span>우프 생산비 미지급</span><strong>${money.format(d.total)}원</strong></div>
@@ -17454,8 +17455,8 @@ function renderProdCost() {
       <div class="panel">
         <div class="panel-head"><h2>생산처</h2>${d.canEdit ? `<button data-prod-import>생산비 시트에서 가져오기</button>` : ""}</div>
         <div class="table-wrap"><table class="compact" data-unit="원">
-          <thead><tr><th>생산처</th><th>미지급</th><th>60일 넘음</th><th>가장 오래된 청구</th><th>마지막 지급</th></tr></thead>
-          <tbody>${rows || `<tr><td colspan="5" class="empty">아직 기록이 없습니다. '생산비 시트에서 가져오기'로 시작하세요.</td></tr>`}</tbody>
+          <thead><tr><th>생산처</th><th>미지급</th><th>60일 넘음</th><th>가장 오래된 청구</th><th>마지막 지급</th><th></th></tr></thead>
+          <tbody>${rows || `<tr><td colspan="6" class="empty">아직 기록이 없습니다. '생산비 시트에서 가져오기'로 시작하세요.</td></tr>`}</tbody>
         </table></div>
       </div>
     </section>
@@ -17466,9 +17467,13 @@ function renderProdPartner() {
   const st = stockState();
   const { partner: p, summary: s, open = [], entries = [], details = [], rates = [], checks = {} } = st.prodDetail;
   const canEdit = st.prod?.canEdit;
-  const tab = st.prodTab || "open";
+  const cand0 = st.prodDetail.candidates || { bills: [], payments: [] };
+  // 원장에 없는 기록을 다 넣고 나면 그 탭이 사라지니 원장으로 보낸다.
+  const tab = st.prodTab === "link" && !(cand0.bills.length + cand0.payments.length) ? "ledger" : (st.prodTab || "open");
   const pliTodo = (st.prodDetail.lines || []).filter((l) => !l.link).length;
-  const sub = [["open", `미지급 ${open.length}`], ["ledger", "원장"], ["check", `공임 대조 ${(checks.mismatches || []).length + (checks.unknown || []).length}`], ["details", `상세내역 · 품목 연결${pliTodo ? ` ${pliTodo}` : ""}`], ["items", "품목·단가 이력"]];
+  const cand = st.prodDetail.candidates || { bills: [], payments: [] };
+  const candCount = cand.bills.length + cand.payments.length;
+  const sub = [["open", `미지급 ${open.length}`], ["ledger", "원장"], ...(candCount ? [["link", `원장에 없는 pay 기록 ${candCount}`]] : []), ["check", `공임 대조 ${(checks.mismatches || []).length + (checks.unknown || []).length}`], ["details", `상세내역 · 품목 연결${pliTodo ? ` ${pliTodo}` : ""}`], ["items", "품목·단가 이력"]];
   let body = "";
   if (tab === "open") {
     body = `<div class="table-wrap"><table class="compact" data-unit="원"><thead><tr><th>청구일</th><th>내용</th><th>남은 금액</th><th>경과</th></tr></thead><tbody>
@@ -17509,6 +17514,18 @@ function renderProdPartner() {
       ${canEdit ? `<form class="form-grid" data-prod-rate style="margin-top:8px"><div class="field two"><div><label>품목</label><input name="item" required></div><div><label>옵션</label><input name="option"></div></div>
         <div class="field two"><div><label>단가(VAT별도)</label><input name="unitPrice" inputmode="numeric" required></div><div><label>시작일</label><input type="date" name="from"></div></div>
         <div class="toolbar"><button type="submit">공임 단가 추가</button></div></form>` : ""}`;
+  } else if (tab === "link") {
+    const row = (x, kind) => `<tr class="${x.inSheet ? "muted" : ""}">
+      <td><input type="checkbox" data-prod-link="${h(x.key)}" ${x.inSheet ? "" : "checked"} ${canEdit ? "" : "disabled"}></td>
+      <td>${h(x.date || "")}</td><td>${kind}</td><td class="wrap">${h(x.memo)}</td><td class="num">${money.format(x.amount)}</td>
+      <td>${x.inSheet ? `<span class="badge muted" title="${h(x.inSheet.memo)}">시트에 있음 ${h(x.inSheet.date)} ${money.format(x.inSheet.amount)}</span>` : ""}</td></tr>`;
+    body = `<p class="muted" style="font-size:12px">명세서·발주서 메뉴의 확정·입고된 발주서·청구서(→ 청구)와 지급완료된 지급요청(→ 지급) 중 이 원장에 아직 없는 건이에요. 발주서 없이 바로 만든 지급요청은 '청구+지급'으로 둘 다 넣어요.
+      생산비 시트를 같이 쓰고 있어서, 시트에 금액·날짜가 비슷한 기록이 있는 건은 '시트에 있음'으로 표시하고 체크를 빼 뒀어요(두 번 들어가지 않게).</p>
+      <div class="table-wrap"><table class="compact" data-unit="원"><thead><tr><th></th><th>날짜</th><th>구분</th><th>내용</th><th>금액</th><th></th></tr></thead><tbody>
+      ${cand.bills.map((x) => row(x, x.docType === "invoice" ? "청구(청구서)" : "청구(발주서)")).join("")}${cand.payments.map((x) => row(x, x.withBill ? "청구+지급" : "지급")).join("")}
+      </tbody></table></div>
+      ${canEdit ? `<div class="toolbar" style="margin-top:8px"><button class="primary" data-prod-link-act="add">고른 건 원장에 넣기</button>
+        <button data-prod-link-act="ignore">고른 건 원장에 안 넣음(목록에서 빼기)</button></div>` : ""}`;
   } else if (tab === "items") {
     body = renderProdItems(st.prodDetail, canEdit);
   } else {
@@ -17644,6 +17661,14 @@ function bindProdCost() {
   app.querySelectorAll("[data-prod-open]").forEach((tr) => tr.addEventListener("click", () => refresh(tr.dataset.prodOpen).catch((e) => showToast(e.message, "error"))));
   app.querySelector("[data-prod-close]")?.addEventListener("click", () => { st.prodSel = ""; st.prodDetail = null; renderApp(); });
   app.querySelectorAll("[data-prod-tab]").forEach((b) => b.addEventListener("click", () => { st.prodTab = b.dataset.prodTab; renderApp(); }));
+  app.querySelectorAll("[data-prod-link-act]").forEach((b) => b.addEventListener("click", () => {
+    const keys = [...app.querySelectorAll("[data-prod-link]:checked")].map((cb) => cb.dataset.prodLink);
+    if (!keys.length) { showToast("고른 기록이 없어요.", "error"); return; }
+    const add = b.dataset.prodLinkAct === "add";
+    if (!add && !confirm(`고른 ${keys.length}건을 원장에 넣지 않고 목록에서 뺄까요? (시트에 이미 있는 건 등)`)) return;
+    run(() => api(`/api/production/partners/${st.prodSel}/link`, { method: "POST", body: { keys, action: add ? "add" : "ignore" } }),
+      add ? `${keys.length}건을 원장에 넣었어요.` : `${keys.length}건을 목록에서 뺐어요.`);
+  }));
   bindProdLines();
   app.querySelector("[data-prod-import]")?.addEventListener("click", async () => {
     if (!confirm("생산비 구글시트를 읽어 청구·지급·상세내역·공임표를 가져옵니다. 이미 가져온 줄은 덮어쓰고, 여기서 고치거나 취소한 줄은 그대로 둡니다. 진행할까요?")) return;
