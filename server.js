@@ -15263,6 +15263,41 @@ async function routeApi(req, res, url) {
   }
 
   // --- v2 생산비: 생산처 청구·지급 원장, 미지급, 공임 대조 -------------------------
+  // 생산처 원장에 아직 없는 pay 기록(2026-12-16 사용자: 세림통상 청구서가 원장에 안 보임).
+  // 원장은 생산비 시트에서 가져온 청구·지급 위주라, 명세서·발주서 메뉴의 발주서·청구서와 청구(지급요청)는
+  // 들어가지 않았다. 시트를 아직 써서 자동으로 넣지 않고, 후보를 보여 주고 골라서 넣는다.
+  // 시트에 금액(±10원)·날짜(±10일)가 비슷한 기록이 있으면 '시트에 있음'으로 표시한다(두 번 들어가지 않게).
+  const prodLinkCandidates = (partner, all, pays, ignored) => {
+    const nameKey = (v) => String(v || "").replace(/주식회사|㈜|\(주\)|\s/g, "").toLowerCase();
+    const pk = nameKey(partner.name);
+    const dayDiff = (a, b) => Math.abs((Date.parse(`${String(a).slice(0, 10)}T00:00:00Z`) - Date.parse(`${String(b).slice(0, 10)}T00:00:00Z`)) / 86400000);
+    const near = (rows, amount, date) => rows.find((r) => !r.voided && r.partnerId === partner.id && Math.abs(Math.round(number(r.amount)) - Math.round(amount)) <= 10 && r.date && date && dayDiff(r.date, date) <= 10);
+    const linkedPo = new Set(all.bills.filter((b) => !b.voided && b.refType === "purchaseOrder").map((b) => b.refId));
+    const linkedPay = new Set(all.pays.filter((x) => !x.voided && x.id.startsWith("pp:pay:")).map((x) => x.id.slice(7)));
+    const bills = (db.purchaseOrders || [])
+      .filter((po) => po.partnerId === partner.id && ["purchase_order", "invoice"].includes(po.docType || "purchase_order") && po.status !== "cancelled"
+        && (po.confirmedAt || po.receipt || po.status === "received") && !linkedPo.has(po.id) && !ignored.has(`po:${po.id}`))
+      .map((po) => {
+        const date = po.receipt?.date || po.orderDate || String(po.createdAt || "").slice(0, 10);
+        const first = (po.lineItems || [])[0];
+        const dup = near(all.bills, number(po.total), date);
+        return { key: `po:${po.id}`, id: po.id, docNo: po.docNo, docType: po.docType || "purchase_order", date, amount: Math.round(number(po.total)),
+          memo: `${po.docNo} ${first?.itemName || ""}${(po.lineItems || []).length > 1 ? ` 외 ${po.lineItems.length - 1}건` : ""}`.trim(),
+          inSheet: dup ? { date: dup.date, amount: dup.amount, memo: dup.memo || "" } : null };
+      });
+    const payments = pays
+      .filter((x) => x.status === "paid" && x.sourceType !== "production" && (x.sourcePartnerId === partner.id || (!x.sourcePartnerId && pk && nameKey(x.payeeName) === pk))
+        && !linkedPay.has(x.id) && !ignored.has(`pay:${x.id}`))
+      .map((x) => {
+        const dup = near(all.pays, number(x.amount), x.paidAt);
+        // 발주서 없이 바로 만든 지급요청은 청구 기록도 따로 없다 — 넣을 때 같은 금액의 청구도 같이 넣는다.
+        return { key: `pay:${x.id}`, id: x.id, code: x.code, date: x.paidAt, amount: Math.round(number(x.amount)), memo: `지급요청 ${x.code} ${x.title || ""}`.trim(),
+          withBill: !x.poId, inSheet: dup ? { date: dup.date, amount: dup.amount, memo: dup.memo || "" } : null };
+      });
+    return { bills: bills.sort((a, b) => String(b.date).localeCompare(String(a.date))), payments: payments.sort((a, b) => String(b.date).localeCompare(String(a.date))) };
+  };
+  const prodIgnored = async () => new Set(((await erp.get("settings", "prodLinkIgnored")) || {}).keys || []);
+
   if (pathname === "/api/production" || pathname.startsWith("/api/production/")) {
     // 생산비는 경영관리 › 자금 아래로 옮겼다: 자금 권한으로 보고 고친다(예전 생산·재고 권한도 그대로 인정).
     if (!(can(actor, "cash", "view") || can(actor, "stock", "view"))) { sendJson(res, 403, { error: "자금 메뉴 권한이 있어야 생산비를 볼 수 있습니다." }); return; }
@@ -15283,10 +15318,14 @@ async function routeApi(req, res, url) {
       const ids = new Set([...all.bills, ...all.pays].map((x) => x.partnerId));
       // 거래처(사업자) 중 생산 태그가 붙은 곳 + 생산비 기록이 있는 곳.
       const isProduction = (p) => p.category === "production" || (Array.isArray(p.roles) && p.roles.includes("production"));
+      const pays = await erp.list("payments").catch(() => []);
+      const ignored = await prodIgnored();
       const partners = db.partners.filter((p) => ids.has(p.id) || (isProduction(p) && p.isActive !== false)).map((p) => {
         const s = production.partnerSummary(ofPartner(all, p.id), today);
-        return { id: p.id, code: p.code || "", name: p.name, company: p.productionCompany || "wooof", ...s };
-      }).sort((a, b) => b.balance - a.balance);
+        const c = prodLinkCandidates(p, all, pays, ignored);
+        const pending = [...c.bills, ...c.payments].filter((x) => !x.inSheet).length;
+        return { id: p.id, code: p.code || "", name: p.name, company: p.productionCompany || "wooof", ...s, pending };
+      }).sort((a, b) => b.balance - a.balance || b.pending - a.pending);
       const wooof = partners.filter((p) => p.company !== "betters_personal");
       sendJson(res, 200, { partners, total: wooof.reduce((s, p) => s + p.balance, 0), over60: wooof.reduce((s, p) => s + p.over60, 0), canEdit,
         canRequestPay: can(actor, "payments", "create") });
@@ -15304,8 +15343,10 @@ async function routeApi(req, res, url) {
       const checks = production.rateChecks({ details, rates, bills: mine.bills, since: `${today.slice(0, 4)}-01-01` });
       const ledger = production.partnerLedger(mine);
       const itemMatch = await prodItemView(db, partner, details);
+      const candidates = prodLinkCandidates(partner, all, await erp.list("payments").catch(() => []), await prodIgnored());
       sendJson(res, 200, {
         ...itemMatch,
+        candidates,
         partner: { id: partner.id, code: partner.code || "", name: partner.name, bankName: partner.bankName || "", bankAccount: partner.bankAccount || "",
           accountHolder: partner.accountHolder || "", company: partner.productionCompany || "wooof" },
         summary: production.partnerSummary(mine, today), open: production.openBills(mine, today),
@@ -15315,6 +15356,42 @@ async function routeApi(req, res, url) {
     }
 
     if (!canEdit) { sendJson(res, 403, { error: "생산비를 고칠 권한이 없습니다." }); return; }
+
+    // 원장에 없는 pay 기록을 골라서 넣거나(add), 원장에 안 넣을 것으로 표시(ignore)한다.
+    const linkMatch = pathname.match(/^\/api\/production\/partners\/([^/]+)\/link$/);
+    if (linkMatch && method === "POST") {
+      const partner = db.partners.find((p) => p.id === linkMatch[1]);
+      if (!partner) { sendJson(res, 404, { error: "거래처를 찾을 수 없습니다." }); return; }
+      const body = await readBody(req);
+      const all = await load();
+      const ignored = await prodIgnored();
+      const c = prodLinkCandidates(partner, all, await erp.list("payments").catch(() => []), ignored);
+      const byKey = new Map([...c.bills, ...c.payments].map((x) => [x.key, x]));
+      const keys = (Array.isArray(body.keys) ? body.keys : []).filter((k) => byKey.has(k));
+      if (!keys.length) { sendJson(res, 400, { error: "넣을 기록을 고르세요." }); return; }
+      if (body.action === "ignore") {
+        await erp.put("settings", { id: "prodLinkIgnored", keys: [...new Set([...ignored, ...keys])] });
+        addAudit(db, actor, "update", "production", partner.id, `${partner.name} 원장에 안 넣음 ${keys.length}건`, null, null);
+        await writeDb(db);
+        sendJson(res, 200, { ok: true, count: keys.length });
+        return;
+      }
+      let n = 0;
+      for (const k of keys) {
+        const x = byKey.get(k);
+        const base = { partnerId: partner.id, partnerName: partner.name, date: x.date, amount: x.amount, memo: x.memo, createdBy: who, createdAt: now() };
+        if (k.startsWith("po:")) await erp.put("prodBills", { ...base, id: `pb:po:${x.id}`, source: x.docType === "invoice" ? "청구서" : "발주서", refType: "purchaseOrder", refId: x.id });
+        else {
+          if (x.withBill) await erp.put("prodBills", { ...base, id: `pb:pay:${x.id}`, source: "지급요청(청구)", refType: "payment", refId: x.id });
+          await erp.put("prodPayments", { ...base, id: `pp:pay:${x.id}`, source: "지급요청", refType: "payment", refId: x.id });
+        }
+        n += 1;
+      }
+      addAudit(db, actor, "create", "production", partner.id, `${partner.name} 원장에 pay 기록 ${n}건 넣음`, null, { keys });
+      await writeDb(db);
+      sendJson(res, 200, { ok: true, count: n });
+      return;
+    }
 
     // 상세내역 줄 ↔ 품목 코드 연결 저장. status: linked(품목 하나) · unsized(사이즈 미기재, 후보 여럿) · skip(연결 안 함)
     if (pathname === "/api/production/line-links" && method === "POST") {
@@ -16394,7 +16471,7 @@ async function routeApi(req, res, url) {
         bankName: payments.normalizeBankName(partner?.bankName || ""), accountNumber: normalizeAccountNumber(partner?.bankAccount || ""), holder: partner?.depositorName || "",
         dueDate: dateOnly(body.dueDate) || poPaymentDueDate(partner, po),
         memo: lines.map((l) => `${l.itemName} ${l.quantity}${l.unit || ""} × ${money(l.unitPrice)}(VAT별도)`).join("\n").slice(0, 2000),
-        poId: po.id, poDocNo: po.docNo
+        poId: po.id, poDocNo: po.docNo, sourcePartnerId: po.partnerId || ""
       };
       rec.code = nextPaymentCode(all, rec.createdAt);
       rec.updatedAt = now();
