@@ -8273,6 +8273,14 @@ function cafe24RedirectUri(req) {
   return `${proto}://${host}/api/cafe24/callback`;
 }
 
+// 화면에서 넣은 카페24 앱 정보를 읽어 연동 모듈에 넣는다(시작할 때, 저장할 때).
+async function loadCafe24Credentials() {
+  const saved = (await erp.get("settings", "cafe24Credentials")) || {};
+  let clientSecret = "";
+  try { clientSecret = saved.clientSecret ? clobe.openSecret(saved.clientSecret) : ""; } catch { clientSecret = ""; }
+  cafe24.setCafe24Credentials({ mallId: saved.mallId, clientId: saved.clientId, clientSecret });
+}
+
 function cafe24IsConnected(db) {
   return Boolean(db.cafe24?.refreshToken);
 }
@@ -10950,6 +10958,56 @@ async function routeApi(req, res, url) {
 
   // --- Cafe24 Admin API endpoints -----------------------------------------
   // Order data and a delegated credential — owner/manager only, same as clobe.
+  // 카페24 앱 정보(Mall ID·Client ID·Client Secret)를 화면에서 넣는다(대표만). 비밀값은 봉인해 두고 돌려주지 않는다.
+  if (pathname === "/api/cafe24-settings") {
+    if (actor.role !== "owner") { sendJson(res, 403, { error: "대표만 카페24 연동 설정을 바꿀 수 있습니다." }); return; }
+    if (!db.cafe24 || typeof db.cafe24 !== "object") db.cafe24 = buildCafe24Namespace();
+    const saved = (await erp.get("settings", "cafe24Credentials")) || {};
+    const view = () => ({
+      mallId: saved.mallId || "", clientId: saved.clientId || "", hasSecret: Boolean(saved.clientSecret),
+      source: cafe24.cafe24CredentialSource(), envConfigured: Boolean(process.env.CAFE24_MALL_ID && process.env.CAFE24_CLIENT_ID && process.env.CAFE24_CLIENT_SECRET),
+      envMallId: String(process.env.CAFE24_MALL_ID || "").trim(),
+      redirectUri: cafe24RedirectUri(req), scope: cafe24.CAFE24_SCOPE,
+      updatedBy: saved.updatedBy || "", updatedAt: saved.updatedAt || "", status: cafe24PublicState(db)
+    });
+    if (method === "GET") { sendJson(res, 200, view()); return; }
+    if (method === "PUT") {
+      const body = await readBody(req);
+      const mallId = String(body.mallId || "").trim().toLowerCase();
+      const clientId = String(body.clientId || "").trim();
+      const secretIn = String(body.clientSecret || "").trim();
+      if (!/^[a-z0-9][a-z0-9-]{1,40}$/.test(mallId)) { sendJson(res, 400, { error: "Mall ID(쇼핑몰 아이디)를 확인하세요. 영문 소문자·숫자예요." }); return; }
+      if (!/^[A-Za-z0-9_-]{8,100}$/.test(clientId)) { sendJson(res, 400, { error: "Client ID를 확인하세요." }); return; }
+      if (!secretIn && !saved.clientSecret) { sendJson(res, 400, { error: "Client Secret을 넣으세요." }); return; }
+      if (secretIn && !/^[A-Za-z0-9_-]{8,200}$/.test(secretIn)) { sendJson(res, 400, { error: "Client Secret 형식을 확인하세요." }); return; }
+      const before = cafe24.cafe24Config();
+      const next = { id: "cafe24Credentials", mallId, clientId, clientSecret: secretIn ? clobe.sealSecret(secretIn) : saved.clientSecret,
+        updatedBy: actor.name || actor.email || "", updatedAt: now() };
+      await erp.put("settings", next);
+      await loadCafe24Credentials();
+      // 다른 앱·쇼핑몰이나 새 비밀값이면 예전 토큰은 쓸 수 없다 — 지우고 다시 연결하게 한다.
+      const after = cafe24.cafe24Config();
+      const changed = before.mallId !== after.mallId || before.clientId !== after.clientId || Boolean(secretIn);
+      if (changed && cafe24IsConnected(db)) db.cafe24 = buildCafe24Namespace();
+      addAudit(db, actor, "update", "cafe24", "credentials", `카페24 앱 정보 저장 (${mallId}${secretIn ? ", 새 Client Secret" : ""})${changed ? " — 다시 연결 필요" : ""}`, null, null);
+      await writeDb(db);
+      Object.assign(saved, next);
+      sendJson(res, 200, view());
+      return;
+    }
+    if (method === "DELETE") {
+      await erp.remove("settings", "cafe24Credentials").catch(() => {});
+      cafe24.setCafe24Credentials({});
+      addAudit(db, actor, "delete", "cafe24", "credentials", "카페24 앱 정보 삭제 — 서버 설정값으로 돌아감", null, null);
+      await writeDb(db);
+      for (const k of Object.keys(saved)) delete saved[k];
+      sendJson(res, 200, view());
+      return;
+    }
+    sendJson(res, 405, { error: "지원하지 않는 요청입니다." });
+    return;
+  }
+
   if (pathname.startsWith("/api/cafe24/")) {
     // 연결(상태·연결·콜백)은 상품동기화 실행 권한으로도 할 수 있다 — 같은 토큰을
     // 두 메뉴가 같이 쓴다. 해제와 주문 조회는 주문매칭 권한만.
@@ -10969,7 +11027,7 @@ async function routeApi(req, res, url) {
 
   if (pathname === "/api/cafe24/connect" && method === "POST") {
     if (!cafe24.cafe24Configured()) {
-      sendJson(res, 400, { error: "CAFE24_MALL_ID / CAFE24_CLIENT_ID / CAFE24_CLIENT_SECRET 환경변수를 먼저 설정하세요." });
+      sendJson(res, 400, { error: "카페24 앱 정보가 없습니다. 관리/설정 › 연동 설정에서 Mall ID·Client ID·Client Secret을 먼저 저장하세요." });
       return;
     }
     try {
@@ -10977,7 +11035,7 @@ async function routeApi(req, res, url) {
       const state = cafe24.createState();
       const connectBody = await readBody(req).catch(() => ({}));
       // 연결을 시작한 화면으로 돌아가게 한다(주문매칭 / 상품동기화).
-      const returnTab = connectBody?.returnTo === "productsync" ? "productsync" : "";
+      const returnTab = ["productsync", "integrations"].includes(connectBody?.returnTo) ? connectBody.returnTo : "";
       cafe24PendingAuth.set(state, { redirectUri, actorId: actor.id, createdAt: Date.now(), returnTab });
       for (const [key, value] of cafe24PendingAuth) {
         if (Date.now() - value.createdAt > CLOBE_AUTH_TTL_MS) cafe24PendingAuth.delete(key);
@@ -17037,6 +17095,7 @@ async function seedConsignChannels() {
 
 if (isMainModule) {
   await ensureDb();
+  try { await loadCafe24Credentials(); } catch (error) { console.error("[cafe24] 저장된 앱 정보를 읽지 못했습니다:", error.message); }
   try { await seedConsignChannels(); } catch (error) { console.error("[seed] 위탁 판매처 세팅 실패:", error.message); }
   try { await seedTailitShipping(); } catch (error) { console.error("[seed] 테일릿 배송비 세팅 실패:", error.message); }
   try { await seedTailitPricing(); } catch (error) { console.error("[seed] 테일릿 판매처 가격 세팅 실패:", error.message); }

@@ -705,7 +705,7 @@ async function init() {
   const clobeResult = params.get("clobe");
   const cafe24Result = params.get("cafe24");
   if (clobeResult || cafe24Result) {
-    state.tab = params.get("tab") === "productsync" ? "productsync" : "reconcile";
+    state.tab = ["productsync", "integrations"].includes(params.get("tab")) ? params.get("tab") : "reconcile";
     const reason = params.get("reason") || "";
     const label = clobeResult ? "클로브ai" : "카페24";
     const result = clobeResult || cafe24Result;
@@ -1103,9 +1103,10 @@ function renderAppInner() {
     ["setup", "확인 필요"],
     ["messenger", "메신저 공유"],
     ["notify", "알림 설정"],
+    ["integrations", "연동 설정"],
     ["notion", "노션 기록"],
     ["guide", "사용가이드"]
-  ].filter(([key]) => key === "guide" || (key === "monthly" || key === "closing" ? can("settlement", "view") : key === "accounts" ? can("procurement", "view") : key === "notify" ? state.admin?.role === "owner" : key === "trade" ? TRADE_SCREENS.some(([k]) => tradeCan(k)) : can(key, "view")) || (key === "pipeline" && can("reconcile", "view"))
+  ].filter(([key]) => key === "guide" || (key === "monthly" || key === "closing" ? can("settlement", "view") : key === "accounts" ? can("procurement", "view") : key === "notify" || key === "integrations" ? state.admin?.role === "owner" : key === "trade" ? TRADE_SCREENS.some(([k]) => tradeCan(k)) : can(key, "view")) || (key === "pipeline" && can("reconcile", "view"))
     || (key === "setup" && (state.admin?.role === "owner" || can("cash", "edit")))
     || (key === "messenger" && (state.admin?.role === "owner" || can("payments", "view") || can("requests", "view") || can("cash", "view")))
     || (key === "notion" && (state.admin?.role === "owner" || can("payments", "view") || can("procurement", "view"))));
@@ -1231,7 +1232,7 @@ const NAV_GROUPS = [
   { key: "mall", label: "자사몰관리", children: ["brands", "prices", "productsync"] },
   { key: "settle", label: "정산", children: ["settlement", "monthly", "npb", "closing"] },
   { key: "mgmt", label: "경영관리", children: ["kpi", "cash", "accounts"] },
-  { key: "admin", label: "관리/설정", children: ["admins", "audits", "archive", "setup", "messenger", "notify", "notion"] }
+  { key: "admin", label: "관리/설정", children: ["admins", "audits", "archive", "setup", "messenger", "notify", "integrations", "notion"] }
 ];
 const navGroupOf = (tab) => NAV_GROUPS.find((g) => g.children.includes(tab));
 // 펼쳐 둔 대분류는 이 브라우저에 기억한다(편의용).
@@ -1437,6 +1438,7 @@ function renderCurrentTab() {
   redirectMovedTabs();
   if (state.tab === "accounts") { state.procurement.screen = "accounts"; return renderProcurement(); }
   if (state.tab === "notify") return renderNotifySettings();
+  if (state.tab === "integrations") return renderIntegrations();
   if (state.tab === "requests") return renderRequests();
   if (state.tab === "prices") return renderPrices();
   if (state.tab === "cs") return renderCs();
@@ -4413,6 +4415,7 @@ function bindCurrentTab() {
   if (state.tab === "brands") bindBrands();
   if (state.tab === "procurement" || state.tab === "accounts") bindProcurement();
   if (state.tab === "notify") { bindShipSettings(); bindTeamAlertSettings(); }
+  if (state.tab === "integrations") bindIntegrations();
   if (state.tab === "payments") bindPayments();
   if (state.tab === "cash") bindCash();
   if (state.tab === "sales") bindSales();
@@ -10454,6 +10457,97 @@ function renderReconcile(embedded = false) {
 // 카페24 주문내역 자동 조회 연결. 클로브와 같은 자리에 두어 외부 연동을 한
 // 화면에서 관리한다. 카페24는 https 리다이렉트만 허용하므로 배포된 주소에서만
 // 연결이 성립한다.
+// ---- 관리/설정 › 연동 설정: 카페24 앱 정보 넣고 다시 연결(2026-12-16 사용자) ----------------
+function renderIntegrations() {
+  const head = pageHead("연동 설정", "카페24 앱을 다시 설치했거나 연결이 계속 실패할 때, 앱 정보를 넣고 다시 연결합니다.");
+  const it = state.integrations || (state.integrations = {});
+  const d = it.data;
+  if (!d) return `${head}<section class="panel"><div class="panel-body"><p class="muted">불러오는 중…</p></div></section>`;
+  const st = d.status || {};
+  const sourceText = d.source === "settings" ? `이 화면에서 넣은 값 사용 중${d.updatedBy ? ` (${h(d.updatedBy)} · ${h(String(d.updatedAt).slice(0, 16).replace("T", " "))})` : ""}`
+    : d.envConfigured ? `서버 설정값 사용 중 (쇼핑몰 ${h(d.envMallId)})` : "앱 정보가 없습니다";
+  return `${head}
+    <section class="panel">
+      <div class="panel-head"><h2>카페24 앱 정보</h2><span class="muted">${sourceText}</span></div>
+      <div class="panel-body">
+        <ol class="muted" style="font-size:13px;line-height:1.7;margin:0 0 12px 18px;padding:0">
+          <li>카페24 개발자센터 › 내 앱 › 앱 정보에서 <b>Client ID</b>, <b>Client Secret</b>을 복사합니다.</li>
+          <li>같은 화면의 <b>Redirect URI</b>에 아래 주소가 등록돼 있는지 확인합니다(없으면 추가).</li>
+          <li>아래에 넣고 [저장] → 아래 [카페24 연결하기]를 누르면 카페24 관리자 로그인·승인 화면으로 갑니다.</li>
+        </ol>
+        <div class="field"><label>Redirect URI (카페24 앱에 등록할 주소)</label>
+          <div style="display:flex;gap:6px"><input readonly value="${h(d.redirectUri)}" data-it-redirect><button type="button" data-it-copy style="white-space:nowrap;flex:none">복사</button></div></div>
+        <form class="form-grid" data-it-form autocomplete="off">
+          <div class="field three">
+            <div><label>Mall ID (쇼핑몰 아이디)</label><input name="mallId" value="${h(d.mallId || d.envMallId || "")}" placeholder="예: wooofmall" required></div>
+            <div><label>Client ID</label><input name="clientId" value="${h(d.clientId || "")}" required></div>
+            <div><label>Client Secret</label><input name="clientSecret" type="password" autocomplete="new-password" placeholder="${d.hasSecret ? "저장됨 — 바꿀 때만 입력" : "필수"}"></div>
+          </div>
+          <p class="muted" style="font-size:12px">Client Secret은 암호화해 저장하고 화면에 다시 보여주지 않아요. 앱 정보를 바꾸면 예전 연결은 끊기고 다시 연결해야 해요.</p>
+          <div class="toolbar"><button class="primary" type="submit">저장</button>
+            ${d.source === "settings" ? `<button type="button" class="ghost" data-it-clear>화면 값 지우기(서버 설정값 쓰기)</button>` : ""}</div>
+        </form>
+        <p class="muted" style="font-size:12px;margin-top:8px">요청 권한: ${h(d.scope)}</p>
+      </div>
+    </section>
+    ${renderCafe24PanelFrom(st)}`;
+}
+function bindIntegrations() {
+  const it = state.integrations || (state.integrations = {});
+  const load = async () => { it.data = await api("/api/cafe24-settings"); state.cafe24.status = it.data.status; };
+  if (!it.data && !it.loading) {
+    it.loading = true;
+    load().catch((e) => showToast(e.message, "error")).finally(() => { it.loading = false; renderApp(); });
+    return;
+  }
+  app.querySelector("[data-it-copy]")?.addEventListener("click", async () => {
+    try { await navigator.clipboard.writeText(app.querySelector("[data-it-redirect]").value); showToast("주소를 복사했어요."); }
+    catch { app.querySelector("[data-it-redirect]").select(); }
+  });
+  app.querySelector("[data-it-form]")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const wasConnected = it.data.status?.connected;
+      it.data = await api("/api/cafe24-settings", { method: "PUT", body: formObject(e.currentTarget) });
+      state.cafe24.status = it.data.status;
+      showToast(wasConnected && !it.data.status.connected ? "저장했어요. 예전 연결은 끊겼으니 [카페24 연결하기]를 눌러 주세요." : "저장했어요. 이제 [카페24 연결하기]를 눌러 주세요.");
+      renderApp();
+    } catch (error) { showToast(error.message || "저장하지 못했어요.", "error"); }
+  });
+  app.querySelector("[data-it-clear]")?.addEventListener("click", async () => {
+    if (!confirm("화면에 넣은 카페24 앱 정보를 지우고 서버 설정값으로 돌아갈까요?")) return;
+    try { it.data = await api("/api/cafe24-settings", { method: "DELETE" }); state.cafe24.status = it.data.status; renderApp(); }
+    catch (error) { showToast(error.message, "error"); }
+  });
+  app.querySelector("[data-cafe24-connect]")?.addEventListener("click", async () => {
+    try {
+      const { authorizeUrl } = await api("/api/cafe24/connect", { method: "POST", body: { returnTo: "integrations" } });
+      window.location.href = authorizeUrl;
+    } catch (error) { showToast(error.message || "카페24 연결 준비 실패", "error"); }
+  });
+  app.querySelector("[data-cafe24-disconnect]")?.addEventListener("click", async () => {
+    if (!confirm("카페24 연결을 해제할까요? 저장된 토큰이 삭제됩니다.")) return;
+    try { await api("/api/cafe24/disconnect", { method: "POST" }); await load(); renderApp(); }
+    catch (error) { showToast(error.message, "error"); }
+  });
+}
+// 연결 상태 칸(주문매칭 화면과 같은 모양). 샘플 보기는 주문매칭 화면에만 둔다.
+function renderCafe24PanelFrom(status) {
+  if (!status.configured) return `<section class="panel"><div class="panel-head"><h2>카페24 연결</h2></div><div class="panel-body"><p class="muted">위에 앱 정보를 먼저 저장하세요.</p></div></section>`;
+  const exp = status.refreshTokenExpiresAt ? h(String(status.refreshTokenExpiresAt).slice(0, 16).replace("T", " ")) : "";
+  return `<section class="panel">
+    <div class="panel-head"><h2>카페24 연결</h2><span class="muted">쇼핑몰 ${h(status.mallId || "")}${status.connectedBy ? ` · ${h(status.connectedBy)} 연결 ${h(String(status.connectedAt || "").slice(0, 10))}` : ""}</span></div>
+    <div class="panel-body">
+      ${!status.connected ? `<p><span class="badge warn">연결 안 됨</span> 주문매칭·입금확인·상품동기화·고객CS 문자가 카페24를 쓰려면 연결해야 해요.</p>`
+        : status.expired ? `<p><span class="badge warn">만료</span> ${exp}에 연결이 만료됐어요. 다시 연결하세요.</p>`
+        : `<p><span class="badge ok">연결됨</span> ${exp ? `갱신 토큰 만료 ${exp} (만료 전 자동 연장)` : ""}</p>`}
+      <div class="action-row">
+        <button class="primary" data-cafe24-connect>${status.connected ? "다시 연결하기" : "카페24 연결하기"}</button>
+        ${status.connected ? `<button class="ghost" data-cafe24-disconnect>연결 해제</button>` : ""}
+      </div>
+    </div></section>`;
+}
+
 function renderCafe24Panel() {
   const state24 = state.cafe24 || {};
   const status = state24.status;
@@ -10465,7 +10559,7 @@ function renderCafe24Panel() {
     return `<section class="panel">
       <div class="panel-head"><h2>카페24 연동</h2></div>
       <div class="panel-body">
-        ${notice("danger", "카페24 연동 설정이 없습니다", "서버 환경변수 CAFE24_MALL_ID / CAFE24_CLIENT_ID / CAFE24_CLIENT_SECRET 가 설정되지 않았습니다. 개발 담당에게 알려 주세요.")}
+        ${notice("danger", "카페24 연동 설정이 없습니다", "카페24 앱 정보가 없습니다. 대표가 관리/설정 › 연동 설정에서 Mall ID·Client ID·Client Secret을 넣고 연결해 주세요.")}
       </div></section>`;
   }
   if (!status.connected) {
